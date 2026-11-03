@@ -1,0 +1,241 @@
+import http from 'node:http';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { randomBytes, randomUUID } from 'node:crypto';
+import { promises as fs } from 'node:fs';
+import { execFile, spawn } from 'node:child_process';
+import { seal, unseal } from './lib/vault.mjs';
+import { PRESETS, findPreset, presetStem } from './lib/presets.mjs';
+import { DEFAULT_NETWORK, normalizeNetwork, createProviderFetch, systemProxyStatus } from './lib/network.mjs';
+import { validateProvider, listModels, generate, cleanHTML, safeError } from './lib/providers.mjs';
+
+const ROOT = path.dirname(fileURLToPath(import.meta.url));
+const MAX_CODE = 8 * 1024 * 1024;
+const CSP = "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'";
+async function atomic(file, value) {
+  const tmp = file + '.' + randomUUID() + '.tmp';
+  await fs.writeFile(tmp, JSON.stringify(value, null, 2), { encoding: 'utf8', mode: 0o600 });
+  await fs.rename(tmp, file);
+}
+async function jsonFile(file, fallback) {
+  try { return JSON.parse(await fs.readFile(file, 'utf8')); }
+  catch (e) { if (e.code === 'ENOENT') return fallback; throw new Error('本地数据无法读取：' + path.basename(file)); }
+}
+async function body(req) {
+  let size = 0; const chunks = [];
+  for await (const chunk of req) { size += chunk.length; if (size > MAX_CODE + 100000) throw new Error('提交的内容过大。'); chunks.push(chunk); }
+  try { return JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { throw new Error('提交的数据格式不正确。'); }
+}
+function send(res, status, data) {
+  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' }); res.end(JSON.stringify(data));
+}
+function publicProvider(p) { const { encryptedKey, ...rest } = p; return { ...rest, hasKey: Boolean(encryptedKey) }; }
+function publicRecord(r) { return { ...r }; }
+function runPS(script, timeout = 180000) {
+  return new Promise((resolve, reject) => {
+    execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-STA', '-Command', '[Console]::OutputEncoding=[Text.Encoding]::UTF8;' + script], { windowsHide: true, encoding: 'utf8', timeout }, (e, stdout) => e ? reject(new Error('无法选择文件夹，可直接填写完整路径。')) : resolve(stdout.trim()));
+  });
+}
+export async function createApp(options = {}) {
+  const dataDir = options.dataDir || process.env.HTML_STUDIO_DATA_DIR || path.join(ROOT, 'data');
+  await fs.mkdir(dataDir, { recursive: true });
+  const configFile = path.join(dataDir, 'config.json'), historyFile = path.join(dataDir, 'history.json');
+  let config = await jsonFile(configFile, { providers: [], selectedProviderId: '', outputDir: options.outputDir || path.join(ROOT, 'results') });
+  config.network = normalizeNetwork(config.network || DEFAULT_NETWORK);
+  const providerFetch = createProviderFetch(() => config.network, options.readSystemProxy);
+  let history = await jsonFile(historyFile, []);
+  const token = randomBytes(32).toString('hex');
+  let pending = Promise.resolve(), busy = false, browseBusy = false;
+  const previews = new Map();
+  function locked(work) { const result = pending.then(work); pending = result.catch(() => {}); return result; }
+  async function persistConfig(next) { await atomic(configFile, next); config = next; }
+  async function saveResult(code, prompt, p, parentId = null, preset = null) {
+    return locked(async () => {
+      const outputDir = config.outputDir;
+      await fs.mkdir(outputDir, { recursive: true });
+      const id = randomUUID();
+      const localDate = new Date(), date = localDate.toISOString();
+      const title = preset?.name || (prompt || '未命名作品').replace(/\s+/g, ' ').slice(0, 60);
+      const name = title.replace(/[<>:"/\\|?*\x00-\x1f]/g, '').slice(0, 32).replace(/[. ]+$/, '') || '作品';
+      const stem = preset ? presetStem(preset.name, localDate) : date.replace(/[:.]/g, '-').slice(0, 19) + '_' + name + '_' + id.slice(0, 8);
+      let filename, fullPath, sequence = 1;
+      while (true) {
+        filename = stem + (sequence === 1 ? '' : '-' + sequence) + '.html';
+        fullPath = path.join(outputDir, filename);
+        try { await fs.writeFile(fullPath, code, { encoding: 'utf8', flag: 'wx' }); break; }
+        catch (e) { if (e.code !== 'EEXIST') throw e; sequence++; }
+      }
+      const record = { id, title, prompt, providerName: p?.name || '手动编辑', model: p?.model || '', createdAt: date, path: fullPath, filename, bytes: Buffer.byteLength(code), parentId, presetId: preset?.id || null, presetName: preset?.name || null };
+      const next = [record, ...history];
+      await atomic(historyFile, next); history = next;
+      return publicRecord(record);
+    });
+  }
+  function provider(id) { const p = config.providers.find(x => x.id === id); if (!p) throw new Error('请先配置并选择供应商。'); return p; }
+  const server = http.createServer(async (req, res) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=(), display-capture=(), usb=()');
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Content-Security-Policy', CSP);
+    const expectedHost = '127.0.0.1:' + server.address().port;
+    if (req.headers.host !== expectedHost) return send(res, 403, { error: '仅允许本机访问。' });
+    const origin = 'http://' + expectedHost;
+    if ((req.headers.origin && req.headers.origin !== origin) || req.headers['sec-fetch-site'] === 'cross-site') return send(res, 403, { error: '不接受其他网页的请求。' });
+    const url = new URL(req.url, origin);
+    if (req.method !== 'GET' && (req.method !== 'POST' || req.headers['x-local-token'] !== token)) return send(res, 403, { error: '页面凭证已失效，请刷新。' });
+    try {
+      if (req.method === 'GET' && url.pathname === '/api/state') return send(res, 200, { appId: 'html-studio', token, providers: config.providers.map(publicProvider), selectedProviderId: config.selectedProviderId, outputDir: config.outputDir, network: config.network, presets: PRESETS, history: history.map(publicRecord) });
+      if (req.method === 'GET' && url.pathname === '/api/network') return send(res, 200, { network: config.network, system: await systemProxyStatus(options.readSystemProxy) });
+      if (req.method === 'POST' && url.pathname === '/api/provider') {
+        const input = await body(req);
+        return await locked(async () => {
+          const old = input.id ? provider(input.id) : null;
+          const p = { id: old?.id || randomUUID(), name: String(input.name || '').trim(), type: input.type, baseUrl: String(input.baseUrl || '').trim().replace(/\/+$/, ''), model: String(input.model || '').trim(), maxTokens: Number(input.maxTokens ?? old?.maxTokens ?? 64000), tokenParameter: input.tokenParameter || old?.tokenParameter || 'max_tokens', encryptedKey: old?.encryptedKey || '' };
+          validateProvider(p);
+          if (typeof input.apiKey === 'string' && input.apiKey.trim()) p.encryptedKey = await seal(input.apiKey.trim());
+          if (!p.encryptedKey) throw new Error('请填写 API 密钥。');
+          const providers = config.providers.filter(x => x.id !== p.id); providers.push(p);
+          await persistConfig({ ...config, providers, selectedProviderId: config.selectedProviderId || p.id });
+          send(res, 200, { provider: publicProvider(p), selectedProviderId: config.selectedProviderId });
+        });
+      }
+      if (req.method === 'POST' && url.pathname === '/api/provider/delete') {
+        const input = await body(req);
+        return await locked(async () => {
+          provider(input.id);
+          const providers = config.providers.filter(x => x.id !== input.id);
+          await persistConfig({ ...config, providers, selectedProviderId: config.selectedProviderId === input.id ? providers[0]?.id || '' : config.selectedProviderId });
+          send(res, 200, { ok: true });
+        });
+      }
+      if (req.method === 'POST' && url.pathname === '/api/settings') {
+        const input = await body(req);
+        return await locked(async () => {
+          const next = { ...config };
+          if ('selectedProviderId' in input) { provider(input.selectedProviderId); next.selectedProviderId = input.selectedProviderId; }
+          if ('network' in input) {
+            if (busy) throw new Error('请先停止生成，再更改代理设置。');
+            next.network = normalizeNetwork(input.network);
+          }
+          if ('outputDir' in input) {
+            if (typeof input.outputDir !== 'string' || !path.isAbsolute(input.outputDir.trim())) throw new Error('请填写完整的本地文件夹路径。');
+            next.outputDir = path.resolve(input.outputDir.trim());
+            await fs.mkdir(next.outputDir, { recursive: true });
+            const probe = path.join(next.outputDir, '.' + randomUUID() + '.write-test');
+            await fs.writeFile(probe, '', { flag: 'wx' }); await fs.unlink(probe);
+          }
+          await persistConfig(next); send(res, 200, { outputDir: config.outputDir, selectedProviderId: config.selectedProviderId, network: config.network });
+        });
+      }
+      if (req.method === 'POST' && url.pathname === '/api/browse') {
+        await body(req);
+        if (browseBusy) throw new Error('文件夹选择窗口已打开。');
+        browseBusy = true;
+        try {
+          const selected = await runPS("Add-Type -AssemblyName System.Windows.Forms; $d=New-Object System.Windows.Forms.FolderBrowserDialog; $d.Description='选择 HTML 结果存放文件夹'; if($d.ShowDialog() -eq 'OK'){[Console]::Out.Write($d.SelectedPath)}; $d.Dispose()");
+          return send(res, 200, { path: selected });
+        } finally { browseBusy = false; }
+      }
+      if (req.method === 'POST' && url.pathname === '/api/models') {
+        const input = await body(req), p = provider(input.id), key = await unseal(p.encryptedKey);
+        try { return send(res, 200, { models: await listModels(p, key, AbortSignal.timeout(30000), providerFetch) }); }
+        catch (e) { throw new Error(safeError(e, key)); }
+      }
+      if (req.method === 'POST' && url.pathname === '/api/generate') {
+        if (busy) return send(res, 409, { error: '已有生成任务，请等待完成或先停止。' });
+        const input = await body(req), p = { ...provider(input.providerId) }, preset = findPreset(input.presetId);
+        if (busy) return send(res, 409, { error: '已有生成任务，请等待完成或先停止。' });
+        if (typeof input.prompt !== 'string' || !input.prompt.trim() || input.prompt.length > 30000) throw new Error('请输入需求，最多 30000 个字符。');
+        busy = true;
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 15 * 60 * 1000);
+        const close = () => controller.abort(); res.on('close', close);
+        let key = '';
+        try {
+          key = await unseal(p.encryptedKey);
+          if (controller.signal.aborted) return;
+          res.writeHead(200, { 'Content-Type': 'application/x-ndjson; charset=utf-8', 'X-Accel-Buffering': 'no' });
+          res.flushHeaders();
+          const event = value => { if (!res.destroyed) res.write(JSON.stringify(value) + '\n'); };
+          event({ type: 'start', provider: p.name, model: p.model });
+          let code = '';
+          await generate(p, key, input.prompt.trim(), controller.signal, chunk => {
+            code += chunk;
+            if (Buffer.byteLength(code) > MAX_CODE) { controller.abort(); throw new Error('生成内容超过 8 MB，已停止。'); }
+            event({ type: 'delta', text: chunk });
+          }, providerFetch);
+          if (controller.signal.aborted) throw new Error('生成已停止。');
+          const html = cleanHTML(code);
+          const record = await saveResult(html, input.prompt.trim(), p, null, preset);
+          event({ type: 'done', code: html, record });
+        } catch (e) {
+          const error = controller.signal.aborted ? '生成已停止或超时。已收到的代码仍保留在编辑区。' : safeError(e, key);
+          if (!res.headersSent) send(res, 400, { error });
+          else if (!res.destroyed) res.write(JSON.stringify({ type: 'error', error }) + '\n');
+        } finally { clearTimeout(timer); res.off('close', close); busy = false; if (!res.writableEnded) res.end(); }
+        return;
+      }
+      if (req.method === 'POST' && url.pathname === '/api/save') {
+        const input = await body(req);
+        if (typeof input.code !== 'string' || Buffer.byteLength(input.code) > MAX_CODE) throw new Error('代码为空或超过 8 MB。');
+        const code = cleanHTML(input.code);
+        const parent = history.find(x => x.id === input.parentId);
+        const preset = parent?.presetName ? { id: parent.presetId, name: parent.presetName } : findPreset(input.presetId);
+        const record = await saveResult(code, String(input.prompt || parent?.prompt || '').slice(0, 30000), { name: parent?.providerName || '手动编辑', model: parent?.model || '' }, parent?.id || null, preset);
+        return send(res, 200, { code, record });
+      }
+      if (req.method === 'GET' && (url.pathname === '/api/result' || url.pathname === '/api/download')) {
+        const r = history.find(x => x.id === url.searchParams.get('id'));
+        if (!r) return send(res, 404, { error: '找不到这条生成记录。' });
+        let code;
+        try { code = await fs.readFile(r.path, 'utf8'); } catch { return send(res, 404, { error: '文件已移动或无法读取：' + r.path }); }
+        if (url.pathname === '/api/result') return send(res, 200, { code, record: publicRecord(r) });
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Content-Disposition': "attachment; filename=\"result.html\"; filename*=UTF-8''" + encodeURIComponent(r.filename), 'Content-Security-Policy': "sandbox; default-src 'none'" });
+        res.end(code); return;
+      }
+      if (req.method === 'POST' && url.pathname === '/api/preview') {
+        const input = await body(req);
+        if (typeof input.code !== 'string' || Buffer.byteLength(input.code) > MAX_CODE) throw new Error('预览代码为空或超过 8 MB。');
+        const id = randomUUID();
+        previews.set(id, { code: input.code, createdAt: Date.now() });
+        while (previews.size > 8) previews.delete(previews.keys().next().value);
+        return send(res, 200, { url: '/preview/' + id });
+      }
+      if (req.method === 'GET' && url.pathname.startsWith('/preview/')) {
+        const preview = previews.get(url.pathname.slice(9));
+        if (!preview || Date.now() - preview.createdAt > 30 * 60 * 1000) return send(res, 404, { error: '预览已过期，请刷新预览。' });
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Content-Security-Policy': "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none'; frame-src 'none'; worker-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'" });
+        res.end(preview.code); return;
+      }
+      const files = { '/': ['index.html', 'text/html'], '/app.js': ['app.js', 'text/javascript'], '/styles.css': ['styles.css', 'text/css'], '/icon.svg': ['icon.svg', 'image/svg+xml'] };
+      if (req.method === 'GET' && files[url.pathname]) {
+        const [file, mime] = files[url.pathname];
+        res.writeHead(200, { 'Content-Type': mime + '; charset=utf-8' });
+        res.end(await fs.readFile(path.join(ROOT, 'public', file))); return;
+      }
+      send(res, 404, { error: '找不到此页面。' });
+    } catch (e) { if (!res.headersSent) send(res, 400, { error: safeError(e) }); else res.end(); }
+  });
+  server.requestTimeout = 0;
+  return { server, token, async listen(port = 0) { await new Promise((resolve, reject) => { server.once('error', reject); server.listen(port, '127.0.0.1', resolve); }); return 'http://127.0.0.1:' + server.address().port; } };
+}
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const app = await createApp();
+  let url;
+  try { url = await app.listen(Number(process.env.PORT || 3210)); }
+  catch (e) {
+    if (e.code !== 'EADDRINUSE') throw e;
+    const target = 'http://127.0.0.1:' + Number(process.env.PORT || 3210);
+    try {
+      const state = await fetch(target + '/api/state', { signal: AbortSignal.timeout(2000) }).then(r => r.json());
+      if (state.appId !== 'html-studio' || !state.token || !Array.isArray(state.providers) || !state.outputDir) throw new Error();
+      url = target;
+    } catch { console.error('端口已被其他程序占用，请换一个 PORT 后启动。'); process.exit(1); }
+  }
+  console.log('HTML Studio：' + url);
+  if (process.argv.includes('--open')) {
+    const browser = spawn('cmd.exe', ['/c', 'start', '', url], { windowsHide: true, stdio: 'ignore' }); browser.on('error', () => {}); browser.unref();
+  }
+  if (!app.server.listening) process.exit(0);
+}

@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>HTML Studio · 本地创作台</title>
+  <link rel="icon" href="/icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/styles.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="/" aria-label="HTML Studio 首页"><img src="/icon.svg" alt="" width="34" height="34"><span>HTML <strong>Studio</strong></span></a>
+    <nav class="main-nav" aria-label="主导航">
+      <button class="nav-item active" id="workspace-nav" type="button">创作台</button>
+      <button class="nav-item" id="history-nav" type="button">生成历史 <span class="nav-count" id="history-count">0</span></button>
+    </nav>
+    <div class="top-actions"><span class="local-badge"><i></i> 本地工作台</span><button class="button ghost" id="settings-button" type="button"><span aria-hidden="true">⚙</span> 设置</button></div>
+  </header>
+  <main>
+    <div id="error-banner" class="error-banner" role="alert" hidden><span id="error-message"></span><button id="dismiss-error" class="icon-button" aria-label="关闭错误消息" type="button">×</button></div>
+    <section id="workspace-view">
+      <div class="page-heading"><div><div class="eyebrow">HTML WORKSPACE</div><h1>HTML 创作台<span class="title-dot">.</span></h1><p>描述需求，生成可独立运行的 HTML。</p></div><button id="new-button" class="button secondary" type="button"><span aria-hidden="true">＋</span> 新建创作</button></div>
+      <div class="workbench">
+        <aside class="composer">
+          <div class="section-title"><span class="step">01</span><h2>描述你的想法</h2></div>
+          <label class="sr-only" for="prompt">创作需求</label>
+          <div class="prompt-wrap"><textarea id="prompt" placeholder="例如：使用 HTML 创建一个孙悟空大战杨戬的 2D 动画，包含兵器碰撞、技能特效和暂停按钮。" maxlength="30000" spellcheck="false"></textarea><span class="input-count" id="prompt-count">0 / 30000</span></div>
+          <div class="examples"><span>试一试</span><button type="button" data-example="battle">孙悟空大战杨戬 ↗</button><button type="button" data-example="solar">交互式太阳系 ↗</button><button type="button" data-example="timer">番茄钟 ↗</button></div>
+          <div class="composer-divider"></div>
+          <div class="section-title"><span class="step">02</span><h2>选择生成模型</h2><button id="manage-provider" class="text-button push" type="button">管理</button></div>
+          <label for="provider-select">供应商</label>
+          <select id="provider-select"><option value="">请先添加供应商</option></select>
+          <label for="model-input">模型</label>
+          <div class="model-control"><input id="model-input" list="workspace-models" placeholder="选择或填写模型名称" autocomplete="off"><button id="load-models" class="icon-button" type="button" title="读取已保存供应商的模型列表" aria-label="读取模型列表">↻</button></div>
+          <datalist id="workspace-models"></datalist>
+          <div id="provider-type" class="field-meta">尚未配置供应商</div>
+          <div class="generate-actions"><button id="generate-button" class="button primary generate" type="button"><span aria-hidden="true">✦</span> 开始生成 <kbd>Ctrl ↵</kbd></button><button id="stop-button" class="button stop" type="button" hidden>停止</button></div>
+          <div id="generation-status" class="generation-status" role="status"><span class="status-dot"></span><span id="status-text">准备就绪</span></div>
+          <div class="save-location"><div><span class="folder-mark" aria-hidden="true">▱</span><span>自动保存位置</span><button id="path-settings" class="text-button push" type="button">更改</button></div><p id="output-path">正在读取…</p></div>
+        </aside>
+        <section class="output-panel" aria-label="生成结果">
+          <div class="output-toolbar"><div class="output-tabs" role="tablist" aria-label="结果视图"><button type="button" id="preview-tab" role="tab" aria-selected="true" aria-controls="preview-panel" class="active">预览</button><button type="button" id="code-tab" role="tab" aria-selected="false" aria-controls="code-panel">代码 <span class="code-tag">&lt;/&gt;</span></button></div><div class="output-actions"><button id="refresh-preview" class="icon-button" title="刷新预览" aria-label="刷新预览" type="button" disabled>↻</button><span class="toolbar-divider"></span><button id="save-button" class="button ghost compact" type="button" disabled>保存副本</button><button id="download-button" class="button dark compact" type="button" disabled><span aria-hidden="true">↓</span> 下载 HTML</button></div></div>
+          <div id="preview-panel" class="preview-panel" role="tabpanel" aria-labelledby="preview-tab"><div class="preview-controls" id="preview-controls" hidden><span id="preview-title">HTML 预览</span><label class="sr-only" for="preview-size">预览尺寸</label><select id="preview-size"><option value="fit">适应窗口</option><option value="desktop">桌面 · 1280</option><option value="mobile">手机 · 390</option></select></div><div id="preview-stage" class="preview-stage"><div class="empty-state" id="empty-state"><div class="empty-symbol" aria-hidden="true"><span>&lt;</span><i></i><span>/&gt;</span></div><h2>等待生成 HTML</h2><p>在左侧输入需求，选择模型后开始生成。</p><div class="empty-flow"><span>输入想法</span><b>→</b><span>生成代码</span><b>→</b><span>预览 · 下载</span></div></div><iframe id="preview-frame" title="HTML 作品预览" sandbox="allow-scripts" referrerpolicy="no-referrer" hidden></iframe><div id="preview-pending" class="preview-pending" hidden><span class="spinner"></span><strong>正在编写 HTML</strong><p>可切换到代码查看实时输出。</p></div></div></div>
+          <div id="code-panel" class="code-panel" role="tabpanel" aria-labelledby="code-tab" hidden><div class="editor-heading"><span><i></i> index.html</span><button id="copy-button" class="text-button" type="button" disabled>复制代码</button></div><label for="code-editor" class="sr-only">HTML 源代码编辑器</label><textarea id="code-editor" class="code-editor" spellcheck="false" placeholder="生成的 HTML 代码会显示在这里，也可以粘贴代码进行预览。" autocapitalize="off" autocomplete="off"></textarea></div>
+          <footer class="output-footer"><span id="document-status">尚无作品</span><span id="code-stats">HTML · CSS · JavaScript</span></footer>
+        </section>
+      </div>
+    </section>
+    <section id="history-view" hidden><div class="page-heading"><div><div class="eyebrow">LOCAL LIBRARY</div><h1>生成历史<span class="title-dot">.</span></h1><p>查看已保存在本机的作品与修改副本。</p></div><label class="history-search"><span class="sr-only">搜索历史</span><input id="history-search" type="search" placeholder="搜索需求、供应商或模型"></label></div><div id="history-list" class="history-list"></div></section>
+  </main>
+  <dialog id="settings-dialog" aria-labelledby="settings-title"><div class="dialog-header"><div><div class="eyebrow">PREFERENCES</div><h2 id="settings-title">工作台设置</h2></div><button class="icon-button close-dialog" id="close-settings" type="button" aria-label="关闭设置">×</button></div><div class="settings-tabs"><button id="providers-settings-tab" class="active" type="button">供应商配置</button><button id="storage-settings-tab" type="button">保存位置</button><button id="network-settings-tab" type="button">网络代理</button></div><div id="settings-error" class="form-error" role="alert" hidden></div><section id="providers-settings"><div class="provider-settings-layout"><aside class="provider-list-side"><div class="mini-heading">供应商 <button id="add-provider" class="text-button" type="button">＋ 添加</button></div><div id="provider-list"></div></aside><form id="provider-form"><input id="provider-id" type="hidden"><div class="form-row"><div><label for="provider-name">名称</label><input id="provider-name" placeholder="例如：我的供应商" maxlength="100" required></div><div><label for="provider-protocol">接口类型</label><select id="provider-protocol"><option value="openai">OpenAI · Chat Completions</option><option value="responses">OpenAI · Responses</option><option value="anthropic">Anthropic · Claude</option><option value="gemini">Google · Gemini</option></select></div></div><label for="provider-base">接口地址</label><input id="provider-base" type="url" placeholder="https://api.example.com/v1" required><div id="base-hint" class="field-meta">填写基础地址，或完整的 /chat/completions 地址。</div><label for="provider-key">API 密钥</label><input id="provider-key" type="password" autocomplete="new-password" placeholder="输入 API 密钥" maxlength="4096"><div class="field-meta">使用 Windows 当前账户加密保存在本机。</div><div class="form-row"><div><label for="provider-model">默认模型</label><input id="provider-model" list="settings-models" placeholder="填写模型 ID" required maxlength="200"><datalist id="settings-models"></datalist></div><div><label for="provider-tokens">最大输出 Token</label><input id="provider-tokens" type="number" value="64000" min="256" max="131072" step="1" required></div></div><button id="settings-load-models" class="text-button load-models-link" type="button">读取已保存配置的模型列表</button><div id="token-parameter-field"><label for="provider-token-parameter">输出上限参数</label><select id="provider-token-parameter"><option value="max_tokens">通用兼容 · max_tokens</option><option value="max_completion_tokens">OpenAI 新模型 · max_completion_tokens</option></select></div><div class="form-actions"><button id="delete-provider" class="button danger ghost" type="button" hidden>删除供应商</button><button class="button primary push" id="save-provider" type="submit">保存供应商</button></div></form></div></section><section id="storage-settings" hidden><form id="storage-form"><label for="storage-path">默认结果文件夹</label><div class="path-control"><input id="storage-path" placeholder="C:\\Users\\...\\results" required><button id="browse-button" class="button secondary" type="button">选择文件夹</button></div><p class="field-meta storage-hint">生成完成后自动保存为 HTML；手动保存会创建副本，保留原文件。</p><div class="form-actions"><button type="submit" id="save-storage" class="button primary push">保存位置</button></div></form></section><section id="network-settings" hidden><form id="network-form"><label for="network-mode">供应商连接方式</label><select id="network-mode"><option value="system">跟随系统代理（FlClash 等）</option><option value="direct">直连</option><option value="manual">手动填写代理</option></select><p class="field-meta">用于模型生成和模型列表请求。本地地址始终直连。</p><div id="manual-proxy-field" hidden><label for="network-url">HTTP / HTTPS 代理地址</label><input id="network-url" type="url" placeholder="http://127.0.0.1:7890" autocomplete="off"><p class="field-meta">填写 FlClash 的 HTTP 或混合代理端口。</p></div><div id="system-proxy-panel" class="network-status"><div class="network-status-heading"><h3>Windows 系统代理</h3><button id="refresh-system-proxy" class="text-button" type="button">刷新</button></div><p id="system-proxy-status" role="status">尚未读取</p></div><div class="form-actions"><span id="network-saved-status" class="field-meta"></span><button id="save-network" type="submit" class="button primary push">保存代理设置</button></div></form></section></dialog>
+  <div id="toast" class="toast" role="status" hidden></div>
+</body>
+</html>

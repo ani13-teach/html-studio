@@ -1,0 +1,7 @@
+data/
+results/
+node_modules/
+.test-output/
+.env
+.env.*
+*.log
