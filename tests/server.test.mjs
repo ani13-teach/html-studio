@@ -6,7 +6,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { createApp } from '../server.mjs';
 import { endpoint, cleanHTML } from '../lib/providers.mjs';
-import { PRESETS, presetStem } from '../lib/presets.mjs';
+import { PRESETS } from '../lib/presets.mjs';
+import { resultFilename, nextGenerationNumber } from '../lib/filenames.mjs';
 
 test('接口地址与 HTML 校验', () => {
   assert.equal(endpoint({ type: 'openai', baseUrl: 'https://example.com' }), 'https://example.com/v1/chat/completions');
@@ -17,10 +18,16 @@ test('接口地址与 HTML 校验', () => {
   assert.throws(() => cleanHTML('<html>unfinished'));
 });
 
-test('预设文件名使用本机年月日时中的月日时', () => {
-  assert.equal(presetStem('孙悟空大战杨戬', new Date(2026, 10, 3, 16, 45)), '孙悟空大战杨戬-11月03日16时');
-  assert.equal(presetStem('番茄钟', new Date(2026, 0, 2, 4, 5)), '番茄钟-01月02日04时');
-  assert.ok(!presetStem('../非法/文件名', new Date()).includes('/'));
+test('文件名只使用供应商名称和累计次数', () => {
+  assert.equal(resultFilename('哈尔', 3), '哈尔-3.html');
+  assert.equal(resultFilename('另一家', 1), '另一家-1.html');
+  assert.equal(resultFilename(null, 1), '手动编辑-1.html');
+  assert.equal(resultFilename('../非法/名称:*? .', 2), '..非法名称-2.html');
+  assert.equal(resultFilename(' /:*? ', 1), '手动编辑-1.html');
+  const provider = { id: 'supplier-1', name: '哈尔', model: 'test-model' };
+  const legacy = [{ providerId: provider.id }, { providerName: '哈尔', model: 'test-model' }, { providerId: 'other' }];
+  assert.equal(nextGenerationNumber(legacy, provider), 3);
+  assert.equal(nextGenerationNumber([...legacy, { providerId: provider.id, generationNumber: 8 }], provider), 9);
 });
 
 test('本地服务完整流程', { timeout: 120000 }, async t => {
@@ -86,6 +93,9 @@ test('本地服务完整流程', { timeout: 120000 }, async t => {
       const events = (await response.text()).trim().split('\n').map(JSON.parse);
       assert.equal(events.at(-1).type, 'done', JSON.stringify(events));
       const done = events.at(-1); records.push(done.record);
+      assert.equal(done.record.providerId, p.id);
+      assert.equal(done.record.filename, p.name + '-1.html');
+      assert.equal(done.record.generationNumber, 1);
       assert.equal(await fs.readFile(done.record.path, 'utf8'), html);
       const cap = captured.at(-1), sent = JSON.stringify(cap.payload);
       assert.ok(!sent.includes(temp)); assert.ok(!('tools' in cap.payload)); assert.ok(!('functions' in cap.payload));
@@ -118,24 +128,44 @@ test('本地服务完整流程', { timeout: 120000 }, async t => {
     const r = await fetch(url + '/api/result?id=' + original.id).then(r => r.json()); assert.equal(r.code, html);
     const download = await fetch(url + '/api/download?id=' + original.id); assert.match(download.headers.get('content-disposition'), /attachment/); assert.equal(await download.text(), html);
     const save = await post('/api/save', { code: html.replace('测试作品', '编辑后'), parentId: original.id, prompt: '修订版' }).then(r => r.json());
+    assert.equal(save.record.providerId, original.providerId);
+    assert.equal(save.record.filename, original.providerName + '-2.html');
+    assert.equal(save.record.generationNumber, original.generationNumber + 1);
     assert.equal(save.record.parentId, original.id); assert.equal(path.dirname(save.record.path), path.join(temp, 'custom')); assert.equal(await fs.readFile(original.path, 'utf8'), html);
     assert.equal((await fetch(url + '/api/result?id=../../config.json')).status, 404);
     assert.equal((await post('/api/save', { code: '<html>partial' })).status, 400);
   });
-  await t.test('预设名称自动保存、重复生成与编辑副本不覆盖', async () => {
+  await t.test('预设不参与命名、重复生成与编辑副本连续编号且不覆盖', async () => {
     const events = await post('/api/generate', { providerId: ids[0], prompt: PRESETS[0].prompt, presetId: 'battle' }).then(r => r.text());
     const result = JSON.parse(events.trim().split('\n').at(-1)); assert.equal(result.type, 'done');
-    const first = result.record, stem = presetStem('孙悟空大战杨戬', new Date(first.createdAt));
-    assert.equal(first.filename, stem + '.html'); assert.equal(first.title, '孙悟空大战杨戬'); assert.equal(first.presetId, 'battle');
+    const first = result.record;
+    assert.equal(first.filename, '更新名称-' + first.generationNumber + '.html'); assert.equal(first.title, '孙悟空大战杨戬'); assert.equal(first.presetId, 'battle');
     assert.ok(!JSON.stringify(captured.at(-1).payload).includes('presetId'));
     const events2 = await post('/api/generate', { providerId: ids[0], prompt: PRESETS[0].prompt, presetId: 'battle' }).then(r => r.text());
     const second = JSON.parse(events2.trim().split('\n').at(-1)).record;
-    const stem2 = presetStem('孙悟空大战杨戬', new Date(second.createdAt));
-    assert.equal(second.filename, stem2 + (stem2 === stem ? '-2' : '') + '.html');
+    assert.equal(second.generationNumber, first.generationNumber + 1);
+    assert.equal(second.filename, '更新名称-' + second.generationNumber + '.html');
     const copy = await post('/api/save', { parentId: first.id, prompt: first.prompt, code: html.replace('测试作品', '预设编辑版') }).then(r => r.json());
+    assert.equal(copy.record.providerId, ids[0]);
+    assert.equal(copy.record.generationNumber, second.generationNumber + 1);
+    assert.equal(copy.record.filename, '更新名称-' + copy.record.generationNumber + '.html');
     assert.equal(copy.record.presetName, '孙悟空大战杨戬'); assert.notEqual(copy.record.path, first.path); assert.notEqual(copy.record.path, second.path);
     assert.equal(await fs.readFile(first.path, 'utf8'), html); assert.equal(await fs.readFile(second.path, 'utf8'), html);
     assert.equal((await post('/api/generate', { providerId: ids[0], prompt: 'test', presetId: '../invalid' })).status, 400);
+  });
+  await t.test('所有预设共用命名规则，不同供应商保留各自 ID', async () => {
+    for (const preset of PRESETS) {
+      const text = await post('/api/generate', { providerId: ids[1], prompt: preset.prompt, presetId: preset.id }).then(r => r.text());
+      const done = JSON.parse(text.trim().split('\n').at(-1));
+      assert.equal(done.type, 'done');
+      assert.equal(done.record.filename, 'responses-' + done.record.generationNumber + '.html');
+      assert.equal(done.record.providerId, ids[1]);
+      const download = await fetch(url + '/api/download?id=' + done.record.id);
+      assert.ok(download.headers.get('content-disposition').includes(encodeURIComponent(done.record.filename)));
+    }
+    const manual = await post('/api/save', { code: html, presetId: 'timer' }).then(r => r.json());
+    assert.equal(manual.record.providerId, ids[1]);
+    assert.equal(manual.record.filename, 'responses-' + manual.record.generationNumber + '.html');
   });
   await t.test('新增默认输出 64000，已有配置不改写', async () => {
     const result = await post('/api/provider', { name: '默认输出检查', type: 'openai', baseUrl: mockUrl, model: 'test-model', apiKey: 'test-default-key' }).then(r => r.json());

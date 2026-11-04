@@ -5,7 +5,8 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import { execFile, spawn } from 'node:child_process';
 import { seal, unseal } from './lib/vault.mjs';
-import { PRESETS, findPreset, presetStem } from './lib/presets.mjs';
+import { PRESETS, findPreset } from './lib/presets.mjs';
+import { resultFilename, nextGenerationNumber } from './lib/filenames.mjs';
 import { DEFAULT_NETWORK, normalizeNetwork, createProviderFetch, systemProxyStatus } from './lib/network.mjs';
 import { validateProvider, listModels, generate, cleanHTML, safeError } from './lib/providers.mjs';
 
@@ -29,7 +30,7 @@ async function body(req) {
 function send(res, status, data) {
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' }); res.end(JSON.stringify(data));
 }
-function publicProvider(p) { const { encryptedKey, ...rest } = p; return { ...rest, hasKey: Boolean(encryptedKey) }; }
+function publicProvider(p) { const { encryptedKey, ...rest } = p; return { ...rest, tagIds: p.tagIds || [], hasKey: Boolean(encryptedKey) }; }
 function publicRecord(r) { return { ...r }; }
 function runPS(script, timeout = 180000) {
   return new Promise((resolve, reject) => {
@@ -42,6 +43,7 @@ export async function createApp(options = {}) {
   const configFile = path.join(dataDir, 'config.json'), historyFile = path.join(dataDir, 'history.json');
   let config = await jsonFile(configFile, { providers: [], selectedProviderId: '', outputDir: options.outputDir || path.join(ROOT, 'results') });
   config.network = normalizeNetwork(config.network || DEFAULT_NETWORK);
+  config.tags ??= [];
   const providerFetch = createProviderFetch(() => config.network, options.readSystemProxy);
   let history = await jsonFile(historyFile, []);
   const token = randomBytes(32).toString('hex');
@@ -49,23 +51,23 @@ export async function createApp(options = {}) {
   const previews = new Map();
   function locked(work) { const result = pending.then(work); pending = result.catch(() => {}); return result; }
   async function persistConfig(next) { await atomic(configFile, next); config = next; }
-  async function saveResult(code, prompt, p, parentId = null, preset = null) {
+  function generationKey(p) { return p?.id ? 'id:' + p.id : JSON.stringify([p?.name || '手动编辑', p?.model || '']); }
+  async function saveResult(code, prompt, p, parentId = null, preset = null, signal = null) {
     return locked(async () => {
+      if (signal?.aborted) throw new Error('生成已停止。');
       const outputDir = config.outputDir;
       await fs.mkdir(outputDir, { recursive: true });
       const id = randomUUID();
       const localDate = new Date(), date = localDate.toISOString();
       const title = preset?.name || (prompt || '未命名作品').replace(/\s+/g, ' ').slice(0, 60);
-      const name = title.replace(/[<>:"/\\|?*\x00-\x1f]/g, '').slice(0, 32).replace(/[. ]+$/, '') || '作品';
-      const stem = preset ? presetStem(preset.name, localDate) : date.replace(/[:.]/g, '-').slice(0, 19) + '_' + name + '_' + id.slice(0, 8);
-      let filename, fullPath, sequence = 1;
+      let filename, fullPath, sequence = Math.max(nextGenerationNumber(history, p), (config.generationCounters?.[generationKey(p)] || 0) + 1);
       while (true) {
-        filename = stem + (sequence === 1 ? '' : '-' + sequence) + '.html';
+        filename = resultFilename(p?.name, sequence);
         fullPath = path.join(outputDir, filename);
         try { await fs.writeFile(fullPath, code, { encoding: 'utf8', flag: 'wx' }); break; }
         catch (e) { if (e.code !== 'EEXIST') throw e; sequence++; }
       }
-      const record = { id, title, prompt, providerName: p?.name || '手动编辑', model: p?.model || '', createdAt: date, path: fullPath, filename, bytes: Buffer.byteLength(code), parentId, presetId: preset?.id || null, presetName: preset?.name || null };
+      const record = { id, title, prompt, generationNumber: sequence, providerId: p?.id || null, providerName: p?.name || '手动编辑', model: p?.model || '', createdAt: date, path: fullPath, filename, bytes: Buffer.byteLength(code), parentId, presetId: preset?.id || null, presetName: preset?.name || null };
       const next = [record, ...history];
       await atomic(historyFile, next); history = next;
       return publicRecord(record);
@@ -85,19 +87,46 @@ export async function createApp(options = {}) {
     const url = new URL(req.url, origin);
     if (req.method !== 'GET' && (req.method !== 'POST' || req.headers['x-local-token'] !== token)) return send(res, 403, { error: '页面凭证已失效，请刷新。' });
     try {
-      if (req.method === 'GET' && url.pathname === '/api/state') return send(res, 200, { appId: 'html-studio', token, providers: config.providers.map(publicProvider), selectedProviderId: config.selectedProviderId, outputDir: config.outputDir, network: config.network, presets: PRESETS, history: history.map(publicRecord) });
+      if (req.method === 'GET' && url.pathname === '/api/state') return send(res, 200, { appId: 'html-studio', capabilities: { batchGeneration: true }, busy, token, providers: config.providers.map(publicProvider), tags: config.tags, selectedProviderId: config.selectedProviderId, outputDir: config.outputDir, network: config.network, presets: PRESETS, history: history.map(publicRecord) });
       if (req.method === 'GET' && url.pathname === '/api/network') return send(res, 200, { network: config.network, system: await systemProxyStatus(options.readSystemProxy) });
       if (req.method === 'POST' && url.pathname === '/api/provider') {
         const input = await body(req);
         return await locked(async () => {
           const old = input.id ? provider(input.id) : null;
           const p = { id: old?.id || randomUUID(), name: String(input.name || '').trim(), type: input.type, baseUrl: String(input.baseUrl || '').trim().replace(/\/+$/, ''), model: String(input.model || '').trim(), maxTokens: Number(input.maxTokens ?? old?.maxTokens ?? 64000), tokenParameter: input.tokenParameter || old?.tokenParameter || 'max_tokens', encryptedKey: old?.encryptedKey || '' };
+          const tagIds = input.tagIds === undefined ? old?.tagIds || [] : input.tagIds;
+          if (!Array.isArray(tagIds) || tagIds.some(id => typeof id !== 'string' || !config.tags.some(tag => tag.id === id))) throw new Error('请选择有效的供应商标签。');
+          p.tagIds = [...new Set(tagIds)];
           validateProvider(p);
           if (typeof input.apiKey === 'string' && input.apiKey.trim()) p.encryptedKey = await seal(input.apiKey.trim());
           if (!p.encryptedKey) throw new Error('请填写 API 密钥。');
           const providers = config.providers.filter(x => x.id !== p.id); providers.push(p);
           await persistConfig({ ...config, providers, selectedProviderId: config.selectedProviderId || p.id });
           send(res, 200, { provider: publicProvider(p), selectedProviderId: config.selectedProviderId });
+        });
+      }
+      if (req.method === 'POST' && url.pathname === '/api/tag') {
+        const input = await body(req);
+        return await locked(async () => {
+          const old = input.id ? config.tags.find(tag => tag.id === input.id) : null;
+          if (input.id && !old) throw new Error('标签不存在，请刷新后重试。');
+          const name = typeof input.name === 'string' ? input.name.trim() : '';
+          if (!name || name.length > 50) throw new Error('标签名称需为 1–50 个字符。');
+          if (config.tags.some(tag => tag.id !== old?.id && tag.name.toLowerCase() === name.toLowerCase())) throw new Error('标签名称已存在。');
+          const tag = { id: old?.id || randomUUID(), name };
+          const tags = old ? config.tags.map(item => item.id === old.id ? tag : item) : [...config.tags, tag];
+          await persistConfig({ ...config, tags });
+          send(res, 200, { tag });
+        });
+      }
+      if (req.method === 'POST' && url.pathname === '/api/tag/delete') {
+        const input = await body(req);
+        return await locked(async () => {
+          if (!config.tags.some(tag => tag.id === input.id)) throw new Error('标签不存在，请刷新后重试。');
+          const tags = config.tags.filter(tag => tag.id !== input.id);
+          const providers = config.providers.map(p => ({ ...p, tagIds: (p.tagIds || []).filter(id => id !== input.id) }));
+          await persistConfig({ ...config, tags, providers });
+          send(res, 200, { ok: true });
         });
       }
       if (req.method === 'POST' && url.pathname === '/api/provider/delete') {
@@ -144,37 +173,70 @@ export async function createApp(options = {}) {
       }
       if (req.method === 'POST' && url.pathname === '/api/generate') {
         if (busy) return send(res, 409, { error: '已有生成任务，请等待完成或先停止。' });
-        const input = await body(req), p = { ...provider(input.providerId) }, preset = findPreset(input.presetId);
+        const input = await body(req), batch = 'providerIds' in input, preset = findPreset(input.presetId);
+        if (batch && (!Array.isArray(input.providerIds) || !input.providerIds.length || input.providerIds.some(id => typeof id !== 'string'))) throw new Error('请至少选择一家供应商。');
+        const ids = batch ? [...new Set(input.providerIds)] : [input.providerId];
+        const providers = ids.map(id => ({ ...provider(id) }));
         if (busy) return send(res, 409, { error: '已有生成任务，请等待完成或先停止。' });
         if (typeof input.prompt !== 'string' || !input.prompt.trim() || input.prompt.length > 30000) throw new Error('请输入需求，最多 30000 个字符。');
         busy = true;
         const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 15 * 60 * 1000);
         const close = () => controller.abort(); res.on('close', close);
-        let key = '';
+        const event = value => { if (!res.destroyed) res.write(JSON.stringify(value) + '\n'); };
         try {
-          key = await unseal(p.encryptedKey);
-          if (controller.signal.aborted) return;
           res.writeHead(200, { 'Content-Type': 'application/x-ndjson; charset=utf-8', 'X-Accel-Buffering': 'no' });
-          res.flushHeaders();
-          const event = value => { if (!res.destroyed) res.write(JSON.stringify(value) + '\n'); };
-          event({ type: 'start', provider: p.name, model: p.model });
-          let code = '';
-          await generate(p, key, input.prompt.trim(), controller.signal, chunk => {
-            code += chunk;
-            if (Buffer.byteLength(code) > MAX_CODE) { controller.abort(); throw new Error('生成内容超过 8 MB，已停止。'); }
-            event({ type: 'delta', text: chunk });
-          }, providerFetch);
-          if (controller.signal.aborted) throw new Error('生成已停止。');
-          const html = cleanHTML(code);
-          const record = await saveResult(html, input.prompt.trim(), p, null, preset);
-          event({ type: 'done', code: html, record });
-        } catch (e) {
-          const error = controller.signal.aborted ? '生成已停止或超时。已收到的代码仍保留在编辑区。' : safeError(e, key);
-          if (!res.headersSent) send(res, 400, { error });
-          else if (!res.destroyed) res.write(JSON.stringify({ type: 'error', error }) + '\n');
-        } finally { clearTimeout(timer); res.off('close', close); busy = false; if (!res.writableEnded) res.end(); }
+          const outcomes = await Promise.all(providers.map(async p => {
+            const taskController = new AbortController();
+            const signal = AbortSignal.any([controller.signal, taskController.signal]);
+            const timer = setTimeout(() => taskController.abort(), 15 * 60 * 1000);
+            const emit = value => event({ ...value, providerId: p.id });
+            let key = '', tooLarge = false;
+            try {
+              key = await unseal(p.encryptedKey);
+              signal.throwIfAborted();
+              emit({ type: 'start', provider: p.name, model: p.model });
+              let code = '', bytes = 0;
+              await generate(p, key, input.prompt.trim(), signal, chunk => {
+                bytes += Buffer.byteLength(chunk);
+                if (bytes > MAX_CODE) { tooLarge = true; taskController.abort(); throw new Error('生成内容超过 8 MB，已停止。'); }
+                code += chunk;
+                emit({ type: 'delta', text: chunk });
+              }, providerFetch);
+              signal.throwIfAborted();
+              const html = cleanHTML(code);
+              const record = await saveResult(html, input.prompt.trim(), p, null, preset, signal);
+              emit({ type: 'done', code: html, record });
+              return true;
+            } catch (e) {
+              const error = tooLarge ? '生成内容超过 8 MB，已停止。' : signal.aborted ? '生成已停止或超时。已收到的代码仍保留在编辑区。' : safeError(e, key);
+              emit({ type: 'error', error });
+              return false;
+            } finally { clearTimeout(timer); }
+          }));
+          if (batch) event({ type: 'batch_done', total: providers.length, succeeded: outcomes.filter(Boolean).length, failed: outcomes.filter(ok => !ok).length });
+        } finally { res.off('close', close); busy = false; if (!res.writableEnded) res.end(); }
         return;
+      }
+      if (req.method === 'POST' && url.pathname === '/api/history/delete') {
+        const input = await body(req);
+        if (!Array.isArray(input.ids) || !input.ids.length || input.ids.some(id => typeof id !== 'string' || !id.trim())) throw new Error('请选择要删除的历史记录。');
+        const ids = new Set(input.ids);
+        return await locked(async () => {
+          const deletedIds = history.filter(record => ids.has(record.id)).map(record => record.id);
+          const next = history.filter(record => !ids.has(record.id));
+          if (deletedIds.length) {
+            const generationCounters = { ...config.generationCounters };
+            for (const record of history.filter(record => ids.has(record.id))) {
+              const p = record.providerId ? { id: record.providerId, name: record.providerName, model: record.model }
+                : config.providers.find(p => p.name === record.providerName && p.model === record.model) || { name: record.providerName, model: record.model };
+              const key = generationKey(p);
+              generationCounters[key] = Math.max(generationCounters[key] || 0, nextGenerationNumber(history, p) - 1);
+            }
+            await persistConfig({ ...config, generationCounters });
+            await atomic(historyFile, next); history = next;
+          }
+          send(res, 200, { deletedIds, history: history.map(publicRecord) });
+        });
       }
       if (req.method === 'POST' && url.pathname === '/api/save') {
         const input = await body(req);
@@ -182,7 +244,10 @@ export async function createApp(options = {}) {
         const code = cleanHTML(input.code);
         const parent = history.find(x => x.id === input.parentId);
         const preset = parent?.presetName ? { id: parent.presetId, name: parent.presetName } : findPreset(input.presetId);
-        const record = await saveResult(code, String(input.prompt || parent?.prompt || '').slice(0, 30000), { name: parent?.providerName || '手动编辑', model: parent?.model || '' }, parent?.id || null, preset);
+        const p = parent
+          ? { id: parent.providerId || config.providers.find(p => p.name === parent.providerName && p.model === parent.model)?.id, name: parent.providerName, model: parent.model }
+          : input.providerId ? provider(input.providerId) : config.providers.find(p => p.id === config.selectedProviderId);
+        const record = await saveResult(code, String(input.prompt || parent?.prompt || '').slice(0, 30000), p, parent?.id || null, preset);
         return send(res, 200, { code, record });
       }
       if (req.method === 'GET' && (url.pathname === '/api/result' || url.pathname === '/api/download')) {
