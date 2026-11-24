@@ -9,6 +9,9 @@ import { PRESETS, findPreset } from './lib/presets.mjs';
 import { resultFilename, nextGenerationNumber } from './lib/filenames.mjs';
 import { DEFAULT_NETWORK, normalizeNetwork, createProviderFetch, systemProxyStatus } from './lib/network.mjs';
 import { validateProvider, listModels, generate, cleanHTML, safeError } from './lib/providers.mjs';
+import { auditRequest, auditPrefix, auditFollowup, summarizeSamples, validateAudit } from './lib/cache-audit.mjs';
+import { COIN_QUESTION, STRICT_INSTRUCTIONS, ANALYSIS_INSTRUCTIONS, gradeAnswer, validateCheck } from './lib/degradation.mjs';
+import { setTimeout as delay } from 'node:timers/promises';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const MAX_CODE = 8 * 1024 * 1024;
@@ -32,6 +35,13 @@ function send(res, status, data) {
 }
 function publicProvider(p) { const { encryptedKey, ...rest } = p; return { ...rest, tagIds: p.tagIds || [], hasKey: Boolean(encryptedKey) }; }
 function publicRecord(r) { return { ...r }; }
+function redactUsage(value, key) {
+  if (!key) return value;
+  if (typeof value === 'string') return value.split(key).join('[密钥]');
+  if (Array.isArray(value)) return value.map(item => redactUsage(item, key));
+  if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([name, item]) => [name.split(key).join('[密钥]'), redactUsage(item, key)]));
+  return value;
+}
 function runPS(script, timeout = 180000) {
   return new Promise((resolve, reject) => {
     execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-STA', '-Command', '[Console]::OutputEncoding=[Text.Encoding]::UTF8;' + script], { windowsHide: true, encoding: 'utf8', timeout }, (e, stdout) => e ? reject(new Error('无法选择文件夹，可直接填写完整路径。')) : resolve(stdout.trim()));
@@ -43,11 +53,12 @@ export async function createApp(options = {}) {
   const configFile = path.join(dataDir, 'config.json'), historyFile = path.join(dataDir, 'history.json');
   let config = await jsonFile(configFile, { providers: [], selectedProviderId: '', outputDir: options.outputDir || path.join(ROOT, 'results') });
   config.network = normalizeNetwork(config.network || DEFAULT_NETWORK);
+  if (!['low', 'medium', 'high', 'xhigh', 'max'].includes(config.reasoningLevel)) config.reasoningLevel = 'high';
   config.tags ??= [];
   const providerFetch = createProviderFetch(() => config.network, options.readSystemProxy);
   let history = await jsonFile(historyFile, []);
   const token = randomBytes(32).toString('hex');
-  let pending = Promise.resolve(), busy = false, browseBusy = false;
+  let pending = Promise.resolve(), busy = false, browseBusy = false, auditBusy = false, degradationBusy = false;
   const previews = new Map();
   function locked(work) { const result = pending.then(work); pending = result.catch(() => {}); return result; }
   async function persistConfig(next) { await atomic(configFile, next); config = next; }
@@ -87,7 +98,7 @@ export async function createApp(options = {}) {
     const url = new URL(req.url, origin);
     if (req.method !== 'GET' && (req.method !== 'POST' || req.headers['x-local-token'] !== token)) return send(res, 403, { error: '页面凭证已失效，请刷新。' });
     try {
-      if (req.method === 'GET' && url.pathname === '/api/state') return send(res, 200, { appId: 'html-studio', capabilities: { batchGeneration: true }, busy, token, providers: config.providers.map(publicProvider), tags: config.tags, selectedProviderId: config.selectedProviderId, outputDir: config.outputDir, network: config.network, presets: PRESETS, history: history.map(publicRecord) });
+      if (req.method === 'GET' && url.pathname === '/api/state') return send(res, 200, { appId: 'html-studio', capabilities: { batchGeneration: true, cacheAudit: true, degradationCheck: true }, busy, auditBusy, degradationBusy, token, providers: config.providers.map(publicProvider), tags: config.tags, selectedProviderId: config.selectedProviderId, outputDir: config.outputDir, network: config.network, reasoningLevel: config.reasoningLevel, presets: PRESETS, history: history.map(publicRecord) });
       if (req.method === 'GET' && url.pathname === '/api/network') return send(res, 200, { network: config.network, system: await systemProxyStatus(options.readSystemProxy) });
       if (req.method === 'POST' && url.pathname === '/api/provider') {
         const input = await body(req);
@@ -144,8 +155,12 @@ export async function createApp(options = {}) {
           const next = { ...config };
           if ('selectedProviderId' in input) { provider(input.selectedProviderId); next.selectedProviderId = input.selectedProviderId; }
           if ('network' in input) {
-            if (busy) throw new Error('请先停止生成，再更改代理设置。');
+            if (busy || auditBusy || degradationBusy) throw new Error('请先停止当前任务，再更改代理设置。');
             next.network = normalizeNetwork(input.network);
+          }
+          if ('reasoningLevel' in input) {
+            if (!['low', 'medium', 'high', 'xhigh', 'max'].includes(input.reasoningLevel)) throw new Error('推理等级无效。');
+            next.reasoningLevel = input.reasoningLevel;
           }
           if ('outputDir' in input) {
             if (typeof input.outputDir !== 'string' || !path.isAbsolute(input.outputDir.trim())) throw new Error('请填写完整的本地文件夹路径。');
@@ -154,7 +169,7 @@ export async function createApp(options = {}) {
             const probe = path.join(next.outputDir, '.' + randomUUID() + '.write-test');
             await fs.writeFile(probe, '', { flag: 'wx' }); await fs.unlink(probe);
           }
-          await persistConfig(next); send(res, 200, { outputDir: config.outputDir, selectedProviderId: config.selectedProviderId, network: config.network });
+          await persistConfig(next); send(res, 200, { outputDir: config.outputDir, selectedProviderId: config.selectedProviderId, network: config.network, reasoningLevel: config.reasoningLevel });
         });
       }
       if (req.method === 'POST' && url.pathname === '/api/browse') {
@@ -167,17 +182,116 @@ export async function createApp(options = {}) {
         } finally { browseBusy = false; }
       }
       if (req.method === 'POST' && url.pathname === '/api/models') {
-        const input = await body(req), p = provider(input.id), key = await unseal(p.encryptedKey);
+        const input = await body(req);
+        const saved = input.id ? provider(input.id) : null;
+        const p = { type: input.type ?? saved?.type, baseUrl: String(input.baseUrl ?? saved?.baseUrl ?? '').trim().replace(/\/+$/, ''), name: '模型列表', model: 'models', maxTokens: 64000 };
+        validateProvider(p);
+        const key = typeof input.apiKey === 'string' && input.apiKey.trim() ? input.apiKey.trim() : saved ? await unseal(saved.encryptedKey) : '';
+        if (!key) throw new Error('请先填写 API 密钥，再获取模型列表。');
+        if (key.length > 4096) throw new Error('API 密钥过长。');
         try { return send(res, 200, { models: await listModels(p, key, AbortSignal.timeout(30000), providerFetch) }); }
         catch (e) { throw new Error(safeError(e, key)); }
       }
+      if (req.method === 'POST' && url.pathname === '/api/degradation-check') {
+        if (busy || auditBusy || degradationBusy) return send(res, 409, { error: '已有任务正在运行，请等待完成或先停止。' });
+        const input = validateCheck(await body(req));
+        const providers = input.providerIds.map(id => ({ ...provider(id), reasoningLevel: config.reasoningLevel }));
+        if (providers.some(p => !p.encryptedKey)) throw new Error('所选供应商缺少 API 密钥。');
+        degradationBusy = true;
+        const controller = new AbortController();
+        const close = () => controller.abort(); res.on('close', close);
+        const event = value => { if (!res.destroyed) res.write(JSON.stringify(value) + '\n'); };
+        try {
+          res.writeHead(200, { 'Content-Type': 'application/x-ndjson; charset=utf-8', 'X-Accel-Buffering': 'no' });
+          event({ type: 'start', providers: providers.map(p => ({ id: p.id, name: p.name, model: p.model })), question: input.questionId === COIN_QUESTION.id ? COIN_QUESTION.name : input.question.slice(0, 100), mode: input.mode });
+          const outcomes = await Promise.all(providers.map(async p => {
+            let key = '';
+            try {
+              key = await unseal(p.encryptedKey);
+              const system = input.mode === 'strict' ? STRICT_INSTRUCTIONS : ANALYSIS_INSTRUCTIONS;
+              const requestPrompt = system + '\n\n【检测题目】\n' + input.question + '\n\n请作答。';
+              const started = Date.now();
+              const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(120000)]);
+              const result = await auditRequest(p, key, [{ role: 'user', content: requestPrompt }], input.maxTokens, signal, providerFetch);
+              signal.throwIfAborted();
+              const answer = (result.reply || []).map(item => {
+                if (typeof item.content === 'string') return item.content;
+                if (Array.isArray(item.content)) return item.content.filter(block => block.type === 'text').map(block => block.text || '').join('');
+                if (Array.isArray(item.parts)) return item.parts.filter(part => part.text && !part.thought).map(part => part.text).join('');
+                return '';
+              }).join('\n').trim();
+              const grade = gradeAnswer(answer, input.expected, input.mode);
+              const sample = { providerId: p.id, providerName: p.name, model: p.model, createdAt: new Date().toISOString(), elapsedMs: Date.now() - started, usage: redactUsage(result.usage, key), answer: answer.slice(0, 30000), grade };
+              event({ type: 'result', sample });
+              return true;
+            } catch (e) {
+              if (controller.signal.aborted) return false;
+              event({ type: 'result', sample: { providerId: p.id, providerName: p.name, model: p.model, createdAt: new Date().toISOString(), error: safeError(e, key), grade: { status: 'error', reason: safeError(e, key) } } });
+              return false;
+            }
+          }));
+          if (!controller.signal.aborted) event({ type: 'done', succeeded: outcomes.filter(Boolean).length, failed: outcomes.filter(ok => !ok).length });
+        } finally { res.off('close', close); degradationBusy = false; if (!res.writableEnded) res.end(); }
+        return;
+      }
+      if (req.method === 'POST' && url.pathname === '/api/cache-audit') {
+        if (busy || auditBusy || degradationBusy) return send(res, 409, { error: '已有任务正在运行，请等待完成或先停止。' });
+        const input = validateAudit(await body(req));
+        const providers = input.providerIds.map(id => ({ ...provider(id), reasoningLevel: config.reasoningLevel }));
+        if (busy || auditBusy || degradationBusy) return send(res, 409, { error: '已有任务正在运行，请等待完成或先停止。' });
+        auditBusy = true;
+        const controller = new AbortController();
+        const close = () => controller.abort(); res.on('close', close);
+        const event = value => { if (!res.destroyed) res.write(JSON.stringify(value) + '\n'); };
+        try {
+          res.writeHead(200, { 'Content-Type': 'application/x-ndjson; charset=utf-8', 'X-Accel-Buffering': 'no' });
+          event({ type: 'start', providers: providers.map(p => ({ id: p.id, name: p.name, model: p.model })), rounds: input.rounds });
+          await Promise.all(providers.map(async p => {
+            if (controller.signal.aborted) return;
+            const prefix = auditPrefix(randomUUID(), input), samples = [], conversation = [];
+            let key = '';
+            try {
+              key = await unseal(p.encryptedKey);
+              for (let round = 1; round <= input.rounds; round++) {
+                controller.signal.throwIfAborted();
+                conversation.push({ role: 'user', content: round === 1 ? prefix : auditFollowup(round, input.appendLength) });
+                event({ type: 'round_start', providerId: p.id, round });
+                const started = Date.now();
+                let sample;
+                try {
+                  const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(120000)]);
+                  const result = await auditRequest(p, key, conversation, input.maxTokens, signal, providerFetch);
+                  signal.throwIfAborted();
+                  sample = { round, elapsedMs: Date.now() - started, usage: redactUsage(result.usage, key), requestBytes: result.requestBytes, messageCount: result.messageCount };
+                  if (result.reply) conversation.push(...result.reply);
+                  else sample.continuationError = '供应商未返回可续接的回复，请提高输出上限后重试。';
+                } catch (e) {
+                  if (controller.signal.aborted) throw e;
+                  sample = { round, elapsedMs: Date.now() - started, error: safeError(e, key) };
+                }
+                samples.push(sample);
+                event({ type: 'sample', providerId: p.id, sample, summary: summarizeSamples(samples) });
+                if (sample.error || sample.continuationError) break;
+                if (round < input.rounds && input.intervalMs) await delay(input.intervalMs, undefined, { signal: controller.signal });
+              }
+              event({ type: 'provider_done', providerId: p.id, summary: summarizeSamples(samples) });
+            } catch (e) {
+              if (controller.signal.aborted) return;
+              event({ type: 'provider_error', providerId: p.id, error: safeError(e, key) });
+            }
+          }));
+          if (!controller.signal.aborted) event({ type: 'done' });
+        } finally { res.off('close', close); auditBusy = false; if (!res.writableEnded) res.end(); }
+        return;
+      }
       if (req.method === 'POST' && url.pathname === '/api/generate') {
+        if (auditBusy || degradationBusy) return send(res, 409, { error: '已有审计任务正在运行，请等待完成或先停止。' });
         if (busy) return send(res, 409, { error: '已有生成任务，请等待完成或先停止。' });
         const input = await body(req), batch = 'providerIds' in input, preset = findPreset(input.presetId);
         if (batch && (!Array.isArray(input.providerIds) || !input.providerIds.length || input.providerIds.some(id => typeof id !== 'string'))) throw new Error('请至少选择一家供应商。');
         const ids = batch ? [...new Set(input.providerIds)] : [input.providerId];
-        const providers = ids.map(id => ({ ...provider(id) }));
-        if (busy) return send(res, 409, { error: '已有生成任务，请等待完成或先停止。' });
+        const providers = ids.map(id => ({ ...provider(id), reasoningLevel: config.reasoningLevel }));
+        if (busy || auditBusy || degradationBusy) return send(res, 409, { error: '已有任务正在运行，请等待完成或先停止。' });
         if (typeof input.prompt !== 'string' || !input.prompt.trim() || input.prompt.length > 30000) throw new Error('请输入需求，最多 30000 个字符。');
         busy = true;
         const controller = new AbortController();
@@ -273,7 +387,7 @@ export async function createApp(options = {}) {
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Content-Security-Policy': "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none'; frame-src 'none'; worker-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'" });
         res.end(preview.code); return;
       }
-      const files = { '/': ['index.html', 'text/html'], '/app.js': ['app.js', 'text/javascript'], '/styles.css': ['styles.css', 'text/css'], '/icon.svg': ['icon.svg', 'image/svg+xml'] };
+      const files = { '/': ['index.html', 'text/html'], '/app.js': ['app.js', 'text/javascript'], '/model-picker.js': ['model-picker.js', 'text/javascript'], '/model-picker.css': ['model-picker.css', 'text/css'], '/cache-audit.js': ['cache-audit.js', 'text/javascript'], '/degradation.js': ['degradation.js', 'text/javascript'], '/degradation.css': ['degradation.css', 'text/css'], '/cache-audit.css': ['cache-audit.css', 'text/css'], '/styles.css': ['styles.css', 'text/css'], '/icon.svg': ['icon.svg', 'image/svg+xml'] };
       if (req.method === 'GET' && files[url.pathname]) {
         const [file, mime] = files[url.pathname];
         res.writeHead(200, { 'Content-Type': mime + '; charset=utf-8' });

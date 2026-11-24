@@ -83,6 +83,18 @@ test('本地服务完整流程', { timeout: 120000 }, async t => {
     assert.equal((await post('/api/settings', {}, { headers: { 'X-Local-Token': app.token, Origin: 'http://evil.example' } })).status, 403);
     assert.equal((await fetch(url + '/data/config.json')).status, 404);
   });
+  await t.test('未保存配置可获取模型，不写入配置', async () => {
+    const before = await fetch(url + '/api/state').then(r => r.json());
+    for (const type of ['openai', 'responses', 'anthropic', 'gemini']) {
+      const result = await post('/api/models', { type, baseUrl: mockUrl, apiKey: 'draft-test-key' });
+      assert.equal(result.status, 200); assert.deepEqual((await result.json()).models, ['test-model']);
+    }
+    assert.equal((await post('/api/models', { type: 'openai', baseUrl: mockUrl })).status, 400);
+    assert.equal((await post('/api/models', { type: 'openai', baseUrl: 'file:///tmp', apiKey: 'draft-test-key' })).status, 400);
+    const after = await fetch(url + '/api/state').then(r => r.json());
+    assert.deepEqual(after.providers, before.providers); assert.equal(after.selectedProviderId, before.selectedProviderId);
+    for (const resource of ['/model-picker.js', '/model-picker.css']) assert.equal((await fetch(url + resource)).status, 200);
+  });
   for (const type of ['openai', 'responses', 'anthropic', 'gemini']) {
     await t.test(type + ' 配置、模型与生成', async () => {
       const r = await post('/api/provider', { name: type, type, baseUrl: mockUrl, model: 'test-model', maxTokens: 16384, apiKey: 'test-secret-key' });
@@ -103,6 +115,12 @@ test('本地服务完整流程', { timeout: 120000 }, async t => {
       if (type === 'openai') assert.equal(cap.payload.max_tokens, 16384);
     });
   }
+  await t.test('编辑配置时可复用已保存密钥获取模型', async () => {
+    const before = await fetch(url + '/api/state').then(r => r.json());
+    const result = await post('/api/models', { id: ids[0], type: 'responses', baseUrl: mockUrl + '/v1' });
+    assert.equal(result.status, 200); assert.deepEqual((await result.json()).models, ['test-model']);
+    assert.deepEqual((await fetch(url + '/api/state').then(r => r.json())).providers, before.providers);
+  });
   await t.test('本地密钥保护、配置持久化与切换', async () => {
     const raw = await fs.readFile(path.join(temp, 'data/config.json'), 'utf8'); assert.ok(!raw.includes('test-secret-key')); assert.ok(raw.includes('encryptedKey'));
     const p = (await fetch(url + '/api/state').then(r => r.json())).providers[0];

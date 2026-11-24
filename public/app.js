@@ -1,7 +1,7 @@
 'use strict';
 const $ = id => document.getElementById(id);
 const types = { openai: 'OpenAI · Chat Completions', responses: 'OpenAI · Responses', anthropic: 'Anthropic · Claude', gemini: 'Google · Gemini' };
-const state = { token: '', providers: [], tags: [], singleTagIds: [], batchTagIds: [], tagSaving: false, selectedProviderId: '', outputDir: '', network: { mode: 'system', url: '' }, savedNetworkSnapshot: '', networkRevision: 0, history: [], presets: [], presetId: '', code: '', record: null, dirty: false, busy: false, controller: null, settingsId: '', previewRevision: 0, started: 0, elapsed: 0, savedProviderSnapshot: '', batchMode: false, batchSupported: false, batchProviderIds: [], tasks: [], activeTaskId: '', batchPrompt: '', batchPresetId: '' };
+const state = { token: '', providers: [], tags: [], singleTagIds: [], batchTagIds: [], tagSaving: false, selectedProviderId: '', outputDir: '', network: { mode: 'system', url: '' }, reasoningLevel: 'high', savedNetworkSnapshot: '', networkRevision: 0, history: [], presets: [], presetId: '', code: '', record: null, dirty: false, busy: false, controller: null, settingsId: '', previewRevision: 0, started: 0, elapsed: 0, savedProviderSnapshot: '', batchMode: false, batchSupported: false, batchProviderIds: [], tasks: [], activeTaskId: '', batchPrompt: '', batchPresetId: '' };
 const historyUI = { managing: false, selected: new Set(), deleteIds: [], deleting: false };
 let toastTimer, progressTimer;
 function toast(message) { $('toast').textContent = message; $('toast').hidden = false; clearTimeout(toastTimer); toastTimer = setTimeout(() => $('toast').hidden = true, 3200); }
@@ -23,10 +23,12 @@ async function api(route, data) {
 function currentProvider() { return state.providers.find(p => p.id === state.selectedProviderId); }
 async function refreshState() {
   const next = await api('/api/state');
-  Object.assign(state, { token: next.token, batchSupported: next.capabilities?.batchGeneration === true, providers: next.providers, tags: next.tags || [], selectedProviderId: next.selectedProviderId, outputDir: next.outputDir, network: next.network || { mode: 'system', url: '' }, presets: next.presets || [], history: next.history });
+  Object.assign(state, { token: next.token, batchSupported: next.capabilities?.batchGeneration === true, providers: next.providers, tags: next.tags || [], selectedProviderId: next.selectedProviderId, outputDir: next.outputDir, network: next.network || { mode: 'system', url: '' }, reasoningLevel: next.reasoningLevel || 'high', presets: next.presets || [], history: next.history });
+  window.studioState = { token: state.token, providers: state.providers };
   state.singleTagIds = state.singleTagIds.filter(id => state.tags.some(tag => tag.id === id));
   state.batchTagIds = state.batchTagIds.filter(id => state.tags.some(tag => tag.id === id));
   renderProviders(); renderHistory();
+  document.dispatchEvent(new Event('studio-state-change'));
   $('output-path').textContent = state.outputDir; $('output-path').title = state.outputDir;
   $('storage-path').value = state.outputDir; fillNetwork();
   document.querySelectorAll('[data-example]').forEach(el => { const preset = state.presets.find(p => p.id === el.dataset.example); if (preset) el.textContent = preset.name + ' ↗'; });
@@ -58,7 +60,7 @@ function renderWorkspaceTags() {
   renderTagOptions('workspace-tag-options', state[key], (id, checked) => {
     state[key] = checked ? [...state[key], id] : state[key].filter(value => value !== id);
     if (state.batchMode) state.batchProviderIds = taggedProviders(state.batchTagIds).map(p => p.id);
-    $('workspace-models').replaceChildren(); renderProviders();
+    renderProviders();
   }, true);
 }
 function renderProviders() {
@@ -72,7 +74,7 @@ function renderProviders() {
   $('model-input').value = p?.model || '';
   $('provider-type').textContent = p ? types[p.type] : '尚未配置供应商';
   $('model-input').disabled = !p || state.busy;
-  $('load-models').disabled = !p || state.busy;
+  workspaceModels.setContext(p ? { id: p.id, type: p.type, baseUrl: p.baseUrl } : null, !p || state.busy || state.batchMode);
   $('provider-select').disabled = state.busy || !providers.length;
   renderWorkspaceTags(); renderBatchProviders();
 }
@@ -182,6 +184,7 @@ function setBusy(busy) {
   $('preview-pending').hidden = !busy;
   $('empty-state').hidden = busy || Boolean(state.code);
   renderProviders(); syncCode(); syncTaskView();
+  document.dispatchEvent(new Event('studio-state-change'));
 }
 function setTab(tab) {
   const preview = tab === 'preview';
@@ -190,11 +193,13 @@ function setTab(tab) {
   $('preview-panel').hidden = !preview; $('code-panel').hidden = preview;
 }
 function setView(view) {
-  const workspace = view === 'workspace';
-  $('workspace-view').hidden = !workspace; $('history-view').hidden = workspace;
-  $('workspace-nav').classList.toggle('active', workspace); $('history-nav').classList.toggle('active', !workspace);
-  if (workspace) { historyUI.managing = false; historyUI.selected.clear(); }
-  else renderHistory();
+  if (!['workspace', 'history', 'audit', 'degradation'].includes(view)) view = 'workspace';
+  for (const name of ['workspace', 'history', 'audit', 'degradation']) {
+    $(name + '-view').hidden = name !== view; $(name + '-nav').classList.toggle('active', name === view);
+  }
+  window.history.replaceState(null, '', '#' + view);
+  if (view === 'workspace') { historyUI.managing = false; historyUI.selected.clear(); }
+  if (view === 'history') renderHistory();
 }
 function hasUnsavedCode() { return state.dirty || state.tasks.some(task => task.providerId !== state.activeTaskId && task.dirty); }
 function canReplace() { return !hasUnsavedCode() || confirm('当前代码有未保存的修改，继续会替换编辑区。是否继续？'); }
@@ -227,6 +232,7 @@ async function syncModel() {
   }
 }
 async function startGeneration() {
+  if (state.auditBusy) throw new Error('请先停止缓存审计，再开始生成。');
   if (state.busy) return;
   clearError();
   if (!$('prompt').value.trim()) { $('prompt').focus(); throw new Error('先写下你想生成的内容。'); }
@@ -483,6 +489,7 @@ function canLeaveProviderForm() {
 }
 function updateProtocolHint() {
   const type = $('provider-protocol').value;
+  syncSettingsModels();
   $('token-parameter-field').hidden = type !== 'openai';
   $('base-hint').textContent = type === 'gemini' ? '填写基础地址，例如 https://generativelanguage.googleapis.com/v1beta。' : type === 'anthropic' ? '填写基础地址，或完整的 /messages 地址。' : type === 'responses' ? '填写基础地址，或完整的 /responses 地址。' : '填写基础地址，或完整的 /chat/completions 地址。';
 }
@@ -492,9 +499,9 @@ function fillProvider(id = '') {
   $('provider-base').value = p?.baseUrl || ''; $('provider-key').value = ''; $('provider-key').placeholder = p?.hasKey ? '已保存，留空保持不变' : '输入 API 密钥';
   $('provider-model').value = p?.model || ''; $('provider-tokens').value = p?.maxTokens ?? 64000;
   $('provider-token-parameter').value = p?.tokenParameter || 'max_tokens';
-  $('delete-provider').hidden = !p; $('settings-load-models').disabled = !p;
+  $('delete-provider').hidden = !p;
   renderTagOptions('provider-tag-options', p?.tagIds || [], () => {});
-  $('settings-models').replaceChildren(); updateProtocolHint(); renderProviderList();
+  settingsModels.close(); updateProtocolHint(); renderProviderList();
   state.savedProviderSnapshot = JSON.stringify(providerFormValue());
 }
 function renderTagManagement() {
@@ -556,15 +563,17 @@ async function refreshSystemProxy() {
 }
 function canLeaveSettingsPanel() {
   if (state.tagSaving) return false;
+  if (!$('reasoning-settings').hidden && $('reasoning-level').value !== state.reasoningLevel) return confirm('推理等级尚未保存，是否放弃这些修改？');
   if (!$('network-settings').hidden && JSON.stringify(networkFormValue()) !== state.savedNetworkSnapshot) return confirm('代理设置尚未保存，是否放弃这些修改？');
   return canLeaveProviderForm();
 }
 function setSettingsTab(tab) {
-  for (const name of ['providers', 'tags', 'storage', 'network']) { $(name + '-settings').hidden = tab !== name; $(name + '-settings-tab').classList.toggle('active', tab === name); }
-  $('settings-error').hidden = true;
+  if (tab === 'reasoning') { $('reasoning-level').value = state.reasoningLevel; $('reasoning-saved-status').textContent = ''; }
+  for (const name of ['providers', 'tags', 'storage', 'network', 'reasoning']) { $(name + '-settings').hidden = tab !== name; $(name + '-settings-tab').classList.toggle('active', tab === name); }
+  $('settings-error').hidden = true; settingsModels.close();
 }
 function openSettings(tab = 'providers') {
-  if (state.busy) return;
+  if (state.busy || state.auditBusy || state.degradationBusy) return;
   clearError(); fillProvider(state.selectedProviderId || ''); $('storage-path').value = state.outputDir; fillNetwork();
   renderTagManagement(); setSettingsTab(tab); $('settings-dialog').showModal();
 }
@@ -575,20 +584,20 @@ async function saveProvider(e) {
     await refreshState(); fillProvider(result.provider.id); toast('供应商配置已保存');
   } finally { button.disabled = false; }
 }
-async function loadModels(id, listId, buttonId) {
-  if (!id) throw new Error('请先保存供应商配置。');
-  const button = $(buttonId); button.disabled = true;
-  try {
-    const result = await api('/api/models', { id });
-    if (!result.models.length) throw new Error('供应商没有返回模型列表，请手动填写模型 ID。');
-    const list = $(listId); list.replaceChildren(); result.models.forEach(model => list.append(new Option(model, model)));
-    toast('已读取 ' + result.models.length + ' 个模型，点击模型输入框选择');
-  } finally { button.disabled = false; }
+const workspaceModels = new ModelPicker('model-input', 'workspace-models', 'load-models', payload => api('/api/models', payload));
+const settingsModels = new ModelPicker('provider-model', 'settings-models', 'settings-load-models', payload => api('/api/models', payload));
+function syncSettingsModels() {
+  const form = providerFormValue();
+  const payload = { id: form.id, type: form.type, baseUrl: form.baseUrl };
+  if (form.apiKey) payload.apiKey = form.apiKey;
+  settingsModels.setContext(payload);
 }
+for (const id of ['provider-base', 'provider-key']) $(id).addEventListener('input', syncSettingsModels);
 $('prompt').addEventListener('input', updatePrompt);
 $('dismiss-error').addEventListener('click', clearError);
 $('workspace-nav').addEventListener('click', () => setView('workspace'));
 $('history-nav').addEventListener('click', () => setView('history'));
+$('degradation-nav').addEventListener('click', () => setView('degradation'));
 $('history-search').addEventListener('input', () => { historyUI.selected.clear(); renderHistory(); });
 $('history-manage').addEventListener('click', () => { historyUI.managing = !historyUI.managing; historyUI.selected.clear(); renderHistory(); });
 $('history-select-all').addEventListener('change', () => {
@@ -607,7 +616,7 @@ $('code-tab').addEventListener('click', () => setTab('code'));
 $('settings-button').addEventListener('click', () => openSettings());
 $('manage-provider').addEventListener('click', () => openSettings());
 $('path-settings').addEventListener('click', () => openSettings('storage'));
-function closeSettings() { if (canLeaveSettingsPanel()) { $('settings-dialog').close(); $('provider-key').value = ''; } }
+function closeSettings() { if (canLeaveSettingsPanel()) { settingsModels.close(); $('settings-dialog').close(); $('provider-key').value = ''; syncSettingsModels(); } }
 $('close-settings').addEventListener('click', closeSettings);
 $('settings-dialog').addEventListener('cancel', e => { e.preventDefault(); closeSettings(); });
 $('providers-settings-tab').addEventListener('click', () => { if (canLeaveSettingsPanel()) { fillProvider(state.settingsId); fillNetwork(); setSettingsTab('providers'); } });
@@ -622,6 +631,8 @@ $('tag-form').addEventListener('submit', safe(async e => {
 }));
 $('storage-settings-tab').addEventListener('click', () => { if (canLeaveSettingsPanel()) { fillNetwork(); setSettingsTab('storage'); } });
 $('network-settings-tab').addEventListener('click', safe(async () => { if (canLeaveSettingsPanel()) { fillNetwork(); setSettingsTab('network'); if (state.network.mode === 'system') await refreshSystemProxy(); } }));
+$('reasoning-settings-tab').addEventListener('click', () => { if (canLeaveSettingsPanel()) { $('reasoning-level').value = state.reasoningLevel; setSettingsTab('reasoning'); } });
+$('reasoning-form').addEventListener('submit', safe(async e => { e.preventDefault(); $('save-reasoning').disabled = true; try { await api('/api/settings', { reasoningLevel: $('reasoning-level').value }); await refreshState(); $('reasoning-saved-status').textContent = '已保存：' + state.reasoningLevel; toast('默认推理等级已保存'); } finally { $('save-reasoning').disabled = false; } }));
 $('network-mode').addEventListener('change', safe(async () => { clearError(); updateNetworkFields(); if ($('network-mode').value === 'system') await refreshSystemProxy(); }));
 $('refresh-system-proxy').addEventListener('click', safe(refreshSystemProxy));
 $('network-form').addEventListener('submit', safe(async e => {
@@ -639,15 +650,10 @@ $('delete-provider').addEventListener('click', safe(async () => {
 }));
 $('provider-select').addEventListener('change', safe(async () => {
   clearError();
-  try { await api('/api/settings', { selectedProviderId: $('provider-select').value }); state.selectedProviderId = $('provider-select').value; $('workspace-models').replaceChildren(); renderProviders(); }
+  try { await api('/api/settings', { selectedProviderId: $('provider-select').value }); state.selectedProviderId = $('provider-select').value; renderProviders(); }
   catch (e) { renderProviders(); throw e; }
 }));
 $('model-input').addEventListener('change', safe(async () => { clearError(); await syncModel(); toast('默认模型已更新'); }));
-$('load-models').addEventListener('click', safe(() => loadModels(state.selectedProviderId, 'workspace-models', 'load-models')));
-$('settings-load-models').addEventListener('click', safe(async () => {
-  if (JSON.stringify(providerFormValue()) !== state.savedProviderSnapshot) throw new Error('配置有修改，请先保存后再读取模型。');
-  await loadModels(state.settingsId, 'settings-models', 'settings-load-models');
-}));
 $('storage-form').addEventListener('submit', safe(async e => {
   e.preventDefault(); clearError(); $('save-storage').disabled = true;
   try { await api('/api/settings', { outputDir: $('storage-path').value }); await refreshState(); toast('默认保存位置已更新'); }
@@ -666,7 +672,7 @@ $('batch-mode').addEventListener('change', () => {
 $('clear-workspace-tags').addEventListener('click', () => {
   if (state.batchMode) { state.batchTagIds = []; state.batchProviderIds = []; }
   else state.singleTagIds = [];
-  $('workspace-models').replaceChildren(); renderProviders();
+  renderProviders();
 });
 $('batch-select-all').addEventListener('click', () => {
   state.batchProviderIds = state.batchProviderIds.length === state.providers.length ? [] : state.providers.map(p => p.id);
@@ -688,8 +694,8 @@ $('new-button').addEventListener('click', () => {
   clearError(); resetTasks(); invalidatePreview(); state.record = null; setCode('', false); $('prompt').value = ''; updatePrompt(); $('empty-state').hidden = false; setTab('preview'); status('准备就绪'); $('prompt').focus();
 });
 document.querySelectorAll('[data-example]').forEach(el => el.addEventListener('click', () => { const preset = state.presets.find(p => p.id === el.dataset.example); if (!preset) return; $('prompt').value = preset.prompt; updatePrompt(); $('prompt').focus(); }));
-document.addEventListener('keydown', safe(async e => { if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && !$('settings-dialog').open && !state.busy) { e.preventDefault(); await startGeneration(); } }));
-window.addEventListener('beforeunload', e => { if (hasUnsavedCode() || state.busy) { e.preventDefault(); e.returnValue = ''; } });
+document.addEventListener('keydown', safe(async e => { if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && !$('settings-dialog').open && !state.busy && $('audit-view').hidden) { e.preventDefault(); await startGeneration(); } }));
+window.addEventListener('beforeunload', e => { if (hasUnsavedCode() || state.busy || state.auditBusy) { e.preventDefault(); e.returnValue = ''; } });
 (async () => {
   $('generate-button').disabled = true;
   try {

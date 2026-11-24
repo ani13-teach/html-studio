@@ -37,7 +37,7 @@ function Assert-StudioIdle([string]$Url) {
   $state = Get-StudioState $Url
   if (-not $state) { throw '无法确认程序是否正在生成，请稍后重试启动。' }
   if ($state.PSObject.Properties.Name -contains 'busy') {
-    if ($state.busy) { throw '正在生成作品，请等待完成或点击停止后，再重新启动以加载更新。' }
+    if ($state.busy -or $state.auditBusy) { throw '当前任务正在运行，请等待完成或点击停止后，再重新启动以加载更新。' }
     return
   }
   # Empty prompts are rejected before calling any supplier, including in older versions.

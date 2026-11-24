@@ -27,11 +27,32 @@ class CDP {
 }
 try {
   const html = `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><title>轨道动画</title><style>*{box-sizing:border-box}body{margin:0;min-height:100vh;background:#111e28;color:#eef2e8;font-family:Arial,"Microsoft YaHei",sans-serif;display:grid;place-items:center}.stage{width:100%;padding:30px;text-align:center}h1{font-size:26px;font-weight:500}p{font-size:13px;color:#93aaa5}canvas{max-width:100%;margin:10px auto}button{background:#d8874d;border:0;color:#11212b;border-radius:6px;padding:10px 25px;cursor:pointer}</style></head><body><div class="stage"><h1>交互式轨道动画</h1><p>行星沿轨道运行 · 点击按钮暂停</p><canvas width="650" height="300" id="canvas"></canvas><div><button id="toggle">暂停动画</button></div></div><script>const ctx=document.getElementById('canvas').getContext('2d');let tick=0,running=true;function draw(){ctx.clearRect(0,0,650,300);ctx.strokeStyle='#304751';for(let r=60;r<=220;r+=55){ctx.beginPath();ctx.ellipse(325,150,r,r*.48,0,0,Math.PI*2);ctx.stroke()}ctx.fillStyle='#e7b058';ctx.beginPath();ctx.arc(325,150,23,0,Math.PI*2);ctx.fill();['#bd7a5c','#70b5a1','#98b8d1','#d9a265'].forEach((c,i)=>{const r=60+i*55;ctx.fillStyle=c;ctx.beginPath();ctx.arc(325+Math.cos(tick/(1+i*.5)+i)*r,150+Math.sin(tick/(1+i*.5)+i)*r*.48,7+i*2,0,Math.PI*2);ctx.fill()});if(running)tick+=.012;requestAnimationFrame(draw)}draw();document.getElementById('toggle').onclick=()=>{running=!running;document.getElementById('toggle').textContent=running?'暂停动画':'继续动画'};window.animationReady=true;try{window.parent.document.body.dataset.compromised='yes'}catch(e){window.parentBlocked=true}fetch('/api/state').then(()=>window.networkBlocked=false).catch(()=>window.networkBlocked=true);</script></body></html>`;
-  let mode = 'normal';
+  let mode = 'normal', auditRequests = [], modelMode = 'normal', modelRequests = 0, releaseModels;
+  const auditActive = new Set();
+  let auditParallelPeak = 0, auditOverlappedProvider = false;
   mock = http.createServer(async (req, res) => {
-    if (req.method === 'GET') { res.setHeader('Content-Type', 'application/json'); return res.end(JSON.stringify({ data: [{ id: 'studio-model' }, { id: 'another-model' }] })); }
+    if (req.method === 'GET') {
+      modelRequests++; res.setHeader('Content-Type', 'application/json');
+      if (modelMode === 'error') { res.writeHead(503); return res.end('{}'); }
+      const data = modelMode === 'empty' ? [] : modelMode === 'long' ? Array.from({ length: 60 }, (_, i) => ({ id: 'long-model-' + String(i).padStart(2, '0') + '-extended-name-for-layout-check' })) : [{ id: 'studio-model' }, { id: 'another-model' }];
+      if (modelMode === 'slow') await new Promise(resolve => { releaseModels = resolve; });
+      return res.end(JSON.stringify({ data }));
+    }
     let raw = ''; for await (const chunk of req) raw += chunk;
     const payload = JSON.parse(raw);
+    if (mode.startsWith('audit')) {
+      auditRequests.push(payload);
+      if (auditActive.has(payload.model)) auditOverlappedProvider = true;
+      auditActive.add(payload.model); auditParallelPeak = Math.max(auditParallelPeak, auditActive.size);
+      res.once('close', () => auditActive.delete(payload.model));
+      if (mode === 'audit-slow') { res.writeHead(200, { 'Content-Type': 'application/json' }); res.write('{'); return; }
+      if (mode === 'audit-error' && payload.model === 'studio-model') { res.writeHead(503); return res.end('{}'); }
+      const round = payload.messages.filter(message => message.role === 'user').length;
+      const tokens = 10000 + (round - 1) * 1000;
+      await sleep(150);
+      res.setHeader('Content-Type', 'application/json');
+      return res.end(JSON.stringify({ usage: mode === 'audit-missing' ? { prompt_tokens: tokens } : { prompt_tokens: tokens, prompt_tokens_details: { cached_tokens: round === 1 ? 0 : tokens - 2000 }, completion_tokens: 2 }, choices: [{ message: { role: 'assistant', content: payload.model + ' reply ' + round }, finish_reason: 'stop' }] }));
+    }
     if (mode === 'error' || (mode === 'batch-partial' && payload.model === 'studio-model')) { res.writeHead(503); return res.end('{}'); }
     res.writeHead(200, { 'Content-Type': 'text/event-stream' });
     if (mode === 'slow' || (mode === 'batch-partial-stop' && payload.model === 'another-model')) {
@@ -74,6 +95,16 @@ try {
   await click('settings-button');
   assert.equal(await evaluate('document.getElementById("provider-tokens").value'), '64000');
   await fill('provider-name', '本地测试供应商'); await fill('provider-base', 'http://127.0.0.1:' + mock.address().port); await fill('provider-key', 'browser-test-key'); await fill('provider-model', 'studio-model');
+  await click('settings-load-models');
+  await until(() => evaluate('document.querySelectorAll("#settings-models [role=option]").length === 2'), '未保存配置未能获取模型');
+  assert.equal(await evaluate('state.providers.length'), 0);
+  assert.equal(await evaluate('document.querySelector("#provider-model").getAttribute("list")'), null);
+  await screenshot('models-unsaved-settings');
+  await size(390, 844);
+  await evaluate('document.getElementById("provider-model").scrollIntoView({block:"center"})');
+  await click('provider-model'); await screenshot('models-mobile-settings');
+  assert.equal(await evaluate('(()=>{const r=settingsModels.panel.getBoundingClientRect();return r.left>=0 && r.right<=innerWidth && r.top>=0 && r.bottom<=innerHeight})()'), true);
+  await evaluate('settingsModels.close()'); await size(1440, 900);
   await evaluate('document.getElementById("provider-form").requestSubmit()');
   await until(() => evaluate('document.getElementById("provider-id").value.length > 0'), '供应商未保存');
   assert.equal(await evaluate('document.getElementById("provider-key").value'), '');
@@ -81,7 +112,7 @@ try {
   await size(390, 844); await screenshot('mobile-settings');
   assert.equal(await evaluate('document.getElementById("settings-dialog").scrollWidth <= document.getElementById("settings-dialog").clientWidth'), true);
   await size(1440, 900);
-  await click('settings-load-models'); await until(() => evaluate('document.getElementById("settings-models").options.length === 2'), '模型未读取');
+  await click('settings-load-models'); await until(() => evaluate('document.querySelectorAll("#settings-models [role=option]").length === 2'), '模型未读取');
   await click('storage-settings-tab'); await fill('storage-path', path.join(temp, 'custom-results'));
   await evaluate('document.getElementById("storage-form").requestSubmit()');
   await until(() => evaluate('document.getElementById("output-path").textContent.includes("custom-results")'), '保存位置未更新');
@@ -203,8 +234,67 @@ try {
   await until(() => evaluate('document.getElementById("model-input").value === "another-model"'), '供应商未切换');
   await fill('provider-select', firstProviderId, 'change');
   await until(() => evaluate('document.getElementById("model-input").value === "studio-model"'), '供应商未切回');
+  await click('model-input');
+  await until(() => evaluate('document.querySelectorAll("#workspace-models [role=option]").length === 2'), '点击输入框未显示完整模型列表');
+  assert.equal(await evaluate('workspaceModels.isOpen'), true);
+  await screenshot('models-workspace');
+  const beforeCachedOpen = modelRequests;
+  await click('prompt'); await click('model-input');
+  assert.equal(modelRequests, beforeCachedOpen, '重复打开应复用列表');
+  await evaluate('workspaceModels.search.value = "no-such-model"; workspaceModels.search.dispatchEvent(new Event("input"))');
+  assert.equal(await evaluate('document.querySelectorAll("#workspace-models [role=option]").length'), 0);
+  assert.equal(await evaluate('document.getElementById("model-input").value'), 'studio-model');
+  await evaluate('workspaceModels.search.value = "ANOTHER"; workspaceModels.search.dispatchEvent(new Event("input"))');
+  assert.equal(await evaluate('document.querySelectorAll("#workspace-models [role=option]").length'), 1);
+  await evaluate('workspaceModels.search.focus()');
+  await call('Input.dispatchKeyEvent', { type: 'keyDown', key: 'ArrowDown' });
+  await call('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter' });
+  await until(() => evaluate('state.providers.find(p => p.id === state.selectedProviderId).model === "another-model"'), '键盘选择未保存');
+  assert.equal(await evaluate('workspaceModels.isOpen'), false);
+  await click('model-input');
+  assert.equal(await evaluate('document.querySelectorAll("#workspace-models [role=option]").length'), 2, '重新打开应显示全部模型');
+  const point = await evaluate('(()=>{const r = Array.from(document.querySelectorAll("#workspace-models [role=option]")).find(el => el.textContent === "studio-model").getBoundingClientRect();return {x:r.x+10,y:r.y+10}})()');
+  await call('Input.dispatchMouseEvent', { type: 'mousePressed', button: 'left', clickCount: 1, ...point });
+  await call('Input.dispatchMouseEvent', { type: 'mouseReleased', button: 'left', clickCount: 1, ...point });
+  await until(() => evaluate('state.providers.find(p => p.id === state.selectedProviderId).model === "studio-model"'), '鼠标选择未保存');
+  modelMode = 'error'; await click('load-models');
+  await until(() => evaluate('workspaceModels.failure.length > 0 && !workspaceModels.loading'), '获取失败未显示');
+  assert.equal(await evaluate('document.getElementById("load-models").textContent'), '重新获取');
+  assert.equal(await evaluate('document.getElementById("model-input").value'), 'studio-model');
+  await screenshot('models-error');
+  modelMode = 'empty'; await evaluate('workspaceModels.refresh.click()');
+  await until(() => evaluate('workspaceModels.loaded && !workspaceModels.loading && workspaceModels.models.length === 0'), '空列表未显示');
+  assert.match(await evaluate('workspaceModels.message.textContent'), /手动填写/);
+  modelMode = 'long'; await click('load-models');
+  await until(() => evaluate('workspaceModels.models.length === 60 && !workspaceModels.loading'), '长列表未加载');
+  await size(900, 760); await evaluate('document.getElementById("model-input").scrollIntoView({block:"center"})');
+  await screenshot('models-narrow');
+  assert.equal(await evaluate('(()=>{const r=workspaceModels.panel.getBoundingClientRect();return r.left>=0 && r.right<=innerWidth && r.top>=0 && r.bottom<=innerHeight})()'), true);
+  await size(390, 844); await screenshot('models-mobile');
+  assert.equal(await evaluate('document.documentElement.scrollWidth <= innerWidth'), true);
+  assert.equal(await evaluate('workspaceModels.list.scrollHeight > workspaceModels.list.clientHeight'), true);
+  await size(1440, 900); await evaluate('scrollTo(0,0)');
+  modelMode = 'slow'; await click('load-models');
+  await until(() => Boolean(releaseModels), '慢速模型请求未开始');
+  assert.equal(await evaluate('document.getElementById("load-models").disabled'), true);
+  await fill('provider-select', secondProviderId, 'change');
+  await until(() => evaluate('state.selectedProviderId === ' + JSON.stringify(secondProviderId)), '请求中切换供应商失败');
+  releaseModels(); modelMode = 'normal'; await sleep(150);
+  assert.equal(await evaluate('workspaceModels.isOpen'), false, '旧请求不能重新打开列表');
+  assert.equal(await evaluate('document.getElementById("model-input").value'), 'another-model');
+  await fill('provider-select', firstProviderId, 'change');
+  await until(() => evaluate('state.selectedProviderId === ' + JSON.stringify(firstProviderId)), '切回供应商失败');
   await click('load-models');
-  await until(() => evaluate('document.getElementById("workspace-models").options.length === 2'), '创作台模型列表未读取');
+  await until(() => evaluate('workspaceModels.models.length === 2 && !workspaceModels.loading'), '刷新列表失败');
+  await evaluate('workspaceModels.search.focus()');
+  await call('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape' });
+  assert.equal(await evaluate('workspaceModels.isOpen'), false);
+  assert.equal(await evaluate('document.activeElement.id'), 'model-input');
+  await fill('model-input', 'manual-model', 'change');
+  await until(() => evaluate('state.providers.find(p => p.id === state.selectedProviderId).model === "manual-model"'), '手动模型 ID 未保存');
+  await fill('model-input', 'studio-model', 'change');
+  await until(() => evaluate('state.providers.find(p => p.id === state.selectedProviderId).model === "studio-model"'), '手动模型恢复失败');
+  if (!process.argv.includes('--models-only')) {
   await toggleTag('workspace-tag-options', primaryTag);
   await evaluate('document.querySelector("[data-example=solar]").click()'); await click('generate-button');
   await until(() => evaluate('document.getElementById("status-text").textContent.includes("生成完成") && !document.getElementById("generate-button").disabled'), '生成未完成');
@@ -423,8 +513,69 @@ try {
   assert.equal((await fetch(url + '/api/state').then(r => r.json())).history[0].providerId, secondProviderId);
   await click('history-nav'); await evaluate('document.querySelector(".history-row-actions .danger").click()'); await click('history-delete-confirm');
   await until(() => evaluate('document.getElementById("history-count").textContent === "0"'), '测试作品历史未移除');
+  mode = 'audit-normal';
+  await click('audit-nav');
+  assert.equal(await evaluate('document.getElementById("audit-rounds").value'), '5');
+  assert.equal(await evaluate('document.getElementById("audit-length").value'), '30000');
+  await until(() => evaluate('document.getElementById("toast").hidden'), '操作反馈未自动关闭');
+  assert.equal(await evaluate('document.getElementById("workspace-view").hidden && document.getElementById("history-view").hidden'), true);
+  await screenshot('audit-empty');
+  await toggleTag('audit-tag-options', backupTag);
+  assert.deepEqual(await evaluate('auditUI.providerIds'), [secondProviderId]);
+  await fill('audit-rounds', '3'); await fill('audit-interval', '0'); await fill('audit-length', '1000'); await fill('audit-output', '64'); await fill('audit-append', '512');
+  await evaluate('document.getElementById("audit-form").requestSubmit()');
+  await until(() => evaluate('!auditUI.busy && auditUI.tasks.length === 1 && auditUI.tasks[0].status === "done"'), '独立审计未完成');
+  assert.equal(auditRequests.length, 3);
+  assert.deepEqual(auditRequests.map(r => r.messages.length), [2, 4, 6]);
+  assert.deepEqual(auditRequests[1].messages.slice(0, 2), auditRequests[0].messages);
+  assert.equal(auditRequests[1].messages[2].content, 'another-model reply 1');
+  const rates = await evaluate('document.getElementById("audit-summary-body").textContent');
+  assert.ok(rates.includes((19000 / 33000 * 100).toFixed(1) + '%'));
+  assert.ok(rates.includes((19000 / 23000 * 100).toFixed(1) + '%'));
+  assert.equal((await fetch(url + '/api/state').then(r => r.json())).history.length, 0);
+  assert.equal(await evaluate('document.getElementById("audit-details").querySelectorAll("tbody tr").length'), 3);
+  await click('audit-clear-tags'); await click('audit-select-all');
+  await evaluate('document.getElementById("audit-form").requestSubmit()');
+  await until(() => evaluate('!auditUI.busy && auditUI.tasks.length === 2'), '多供应商审计未完成');
+  assert.equal(auditOverlappedProvider, false);
+  assert.equal(await evaluate('auditUI.tasks.every(t => t.samples.map(s => s.messageCount).join() === "1,3,5")'), true);
+  await screenshot('audit-results-desktop');
+  await size(900, 760); await screenshot('audit-results-narrow');
+  assert.equal(await evaluate('document.documentElement.scrollWidth <= innerWidth'), true);
+  await size(390, 844); await screenshot('audit-results-mobile');
+  assert.equal(await evaluate('document.documentElement.scrollWidth <= innerWidth'), true);
+  await evaluate('document.getElementById("audit-summary-wrap").scrollIntoView()'); await screenshot('audit-results-mobile-table');
+  await size(1440, 900); await evaluate('scrollTo(0,0)');
+  mode = 'audit-missing'; await evaluate('document.getElementById("audit-form").requestSubmit()');
+  await until(() => evaluate('!auditUI.busy && auditUI.tasks.length === 2 && auditUI.tasks.every(t => t.samples.length === 3)'), '缺失字段审计未完成');
+  assert.equal(await evaluate('auditUI.tasks.every(t => t.summary.measured === 0)'), true);
+  assert.match(await evaluate('document.getElementById("audit-details").textContent'), /未返回/);
+  await screenshot('audit-missing-usage');
+  mode = 'audit-error'; await evaluate('document.getElementById("audit-form").requestSubmit()');
+  await until(() => evaluate('!auditUI.busy && auditUI.tasks.some(t => t.status === "error")'), '部分失败审计未完成');
+  assert.equal(await evaluate('auditUI.tasks.some(t => t.status === "done")'), true);
+  await screenshot('audit-partial-failure');
+  mode = 'audit-slow'; await evaluate('document.getElementById("audit-form").requestSubmit()');
+  await until(() => evaluate('auditUI.busy && auditUI.tasks.some(t => t.status === "running")'), '慢速审计未启动');
+  assert.equal(await evaluate('document.getElementById("audit-start").disabled && document.getElementById("settings-button").disabled'), true);
+  assert.equal(await evaluate('Array.from(document.querySelectorAll("#audit-provider-list input, #audit-tag-options input")).every(el => el.disabled)'), true);
+  await click('audit-stop');
+  await until(() => evaluate('!auditUI.busy'), '停止审计失败');
+  assert.match(await evaluate('document.getElementById("audit-status").textContent'), /已停止/);
+  assert.equal(await evaluate('auditUI.tasks.every(t => t.status === "stopped")'), true);
+  await screenshot('audit-stopped');
+  await call('Page.reload');
+  await until(() => evaluate('typeof auditUI !== "undefined" && state.token && !document.getElementById("audit-view").hidden'), '缓存审计直接入口未恢复');
+  await click('audit-manage');
+  assert.equal(await evaluate('document.getElementById("settings-dialog").open'), true);
+  assert.equal(await evaluate('state.providers.length'), 2);
+  await click('close-settings');
+  await click('workspace-nav');
+  assert.equal(await evaluate('document.getElementById("audit-view").hidden'), true);
+  }
   assert.deepEqual(cdp.errors, []);
-  console.log('浏览器验收通过：配置、模型列表、保存目录、流式生成、动画交互、预览隔离、编辑副本、复制、下载、历史、多供应商并行、结果切换、部分失败与停止、标签增删改、多标签归属、标签筛选和批量勾选。');
+  if (process.argv.includes('--models-only')) console.log('模型列表验收通过：未保存配置获取、自动获取、缓存、搜索、空结果、鼠标选择、键盘选择、手动输入、失败重试、空列表、长列表、切换供应商、弹出位置与关闭。');
+  else console.log('浏览器验收通过：独立缓存审计、逐轮数据、供应商对比、标签筛选、缺失字段、部分失败、停止、直接入口，以及配置、模型列表、保存目录、流式生成、动画交互、预览隔离、编辑副本、复制、下载、历史、多供应商并行、结果切换、部分失败与停止、标签增删改、多标签归属、标签筛选和批量勾选。');
   console.log('截图：' + shots);
 } finally {
   if (cdp) { await cdp.call('Browser.close').catch(() => {}); cdp.ws.close(); }
