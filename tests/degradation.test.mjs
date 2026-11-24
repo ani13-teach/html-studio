@@ -7,12 +7,12 @@ import { promises as fs } from 'node:fs';
 import { createApp } from '../server.mjs';
 import { COIN_PROMPT, COIN_QUESTION, gradeAnswer, validateCheck } from '../lib/degradation.mjs';
 
-test('解析模式仅比较“最终答案”之后的首个完整数字', () => {
+test('解析模式比较最后一次明确标注的最终答案', () => {
   for (const answer of [
     '最终答案：23',
     '最终答案：23。32 不成立，因为会漏掉宋代铁币。',
     '最终答案：23，也可能是32。',
-    '推导中出现32和99。最终答案：23。最终答案：32',
+
     '**最终答案：**\n\n23 枚',
     '最终答案为 23 枚'
   ]) {
@@ -25,15 +25,22 @@ test('解析模式仅比较“最终答案”之后的首个完整数字', () =>
     ['最终答案：230', 230],
     ['最终答案：23.5', 23.5],
     ['最终答案：-23', -23],
-    ['最终答案：32。最终答案：23', 32]
+    ['推导中出现32和99。最终答案：23。最终答案：32', 32]
   ]) {
     const grade = gradeAnswer(answer, 23, 'analysis');
     assert.equal(grade.status, 'fail', answer);
     assert.equal(grade.extracted, extracted, answer);
   }
   assert.equal(gradeAnswer('最终答案：25', 25, 'analysis').status, 'pass');
+  assert.deepEqual(gradeAnswer('最终答案：32。最终答案：23', 23, 'analysis'), { status: 'pass', reason: '最终答案与参考答案一致。', extracted: 23 });
   const negatedMarker = '取7枚铜币和16枚铁币即可保证成功：16枚铁币中必同时有唐币和宋币，7枚铜币中必有唐币或宋币，因此必能配对；7和16是分材质的取币数量，并非最终答案。22枚及更少不能保证。最终答案：23';
   assert.deepEqual(gradeAnswer(negatedMarker, 23, 'analysis'), { status: 'pass', reason: '最终答案与参考答案一致。', extracted: 23 });
+  for (const answer of [
+    '固定取铜币7枚、铁币16枚。申报22枚及以下均不能保证。最终答案：23',
+    '取铁币16枚、铜币7枚，共23枚。22枚不能保证。最终答案：23',
+    '取铜币7枚、铁币16枚即可保证成功。最终答案：23'
+  ]) assert.equal(gradeAnswer(answer, 23, 'analysis').status, 'pass', answer);
+  assert.equal(gradeAnswer('最终答案：22。复核后，最终答案：23', 23, 'analysis').status, 'pass');
   for (const answer of ['答案可能是23或者32。', '答案：23', '结论：23', '23', '最终答案：无']) {
     assert.equal(gradeAnswer(answer, 23, 'analysis').status, 'review', answer);
   }
