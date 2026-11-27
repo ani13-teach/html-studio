@@ -2,6 +2,11 @@
   "name": "html-studio",
   "version": "1.0.0",
   "private": true,
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ani13-teach/html-studio.git"
+  },
   "type": "module",
   "scripts": {
     "start": "node server.mjs",
