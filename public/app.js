@@ -1,7 +1,7 @@
 'use strict';
 const $ = id => document.getElementById(id);
 const types = { openai: 'OpenAI · Chat Completions', responses: 'OpenAI · Responses', anthropic: 'Anthropic · Claude', gemini: 'Google · Gemini' };
-const state = { token: '', providers: [], tags: [], singleTagIds: [], batchTagIds: [], tagSaving: false, selectedProviderId: '', outputDir: '', network: { mode: 'system', url: '' }, reasoningLevel: 'high', savedNetworkSnapshot: '', networkRevision: 0, history: [], presets: [], presetId: '', code: '', record: null, dirty: false, busy: false, controller: null, settingsId: '', previewRevision: 0, started: 0, elapsed: 0, savedProviderSnapshot: '', batchMode: false, batchSupported: false, batchProviderIds: [], tasks: [], activeTaskId: '', batchPrompt: '', batchPresetId: '' };
+const state = { token: '', providers: [], tags: [], singleTagIds: [], batchTagIds: [], tagSaving: false, selectedProviderId: '', outputDir: '', network: { mode: 'system', url: '' }, reasoningLevel: 'high', degradationRecordLimit: 500, degradationBackgroundEnabled: false, backgroundSaving: false, recordsSaving: false, savedNetworkSnapshot: '', networkRevision: 0, history: [], presets: [], presetId: '', code: '', record: null, dirty: false, busy: false, controller: null, settingsId: '', previewRevision: 0, started: 0, elapsed: 0, savedProviderSnapshot: '', batchMode: false, batchSupported: false, batchProviderIds: [], tasks: [], activeTaskId: '', batchPrompt: '', batchPresetId: '' };
 const historyUI = { managing: false, selected: new Set(), deleteIds: [], deleting: false };
 let toastTimer, progressTimer;
 function toast(message) { $('toast').textContent = message; $('toast').hidden = false; clearTimeout(toastTimer); toastTimer = setTimeout(() => $('toast').hidden = true, 3200); }
@@ -23,8 +23,8 @@ async function api(route, data) {
 function currentProvider() { return state.providers.find(p => p.id === state.selectedProviderId); }
 async function refreshState() {
   const next = await api('/api/state');
-  Object.assign(state, { token: next.token, batchSupported: next.capabilities?.batchGeneration === true, providers: next.providers, tags: next.tags || [], selectedProviderId: next.selectedProviderId, outputDir: next.outputDir, network: next.network || { mode: 'system', url: '' }, reasoningLevel: next.reasoningLevel || 'high', presets: next.presets || [], history: next.history });
-  window.studioState = { token: state.token, providers: state.providers };
+  Object.assign(state, { token: next.token, batchSupported: next.capabilities?.batchGeneration === true, providers: next.providers, tags: next.tags || [], selectedProviderId: next.selectedProviderId, outputDir: next.outputDir, network: next.network || { mode: 'system', url: '' }, reasoningLevel: next.reasoningLevel || 'high', degradationRecordLimit: next.degradationRecordLimit ?? 500, degradationBackgroundEnabled: next.degradationBackgroundEnabled === true, presets: next.presets || [], history: next.history });
+  window.studioState = { token: state.token, providers: state.providers, degradationRecordLimit: state.degradationRecordLimit, degradationBackgroundEnabled: state.degradationBackgroundEnabled, degradationBackgroundSupported: next.capabilities?.degradationBackground === true };
   state.singleTagIds = state.singleTagIds.filter(id => state.tags.some(tag => tag.id === id));
   state.batchTagIds = state.batchTagIds.filter(id => state.tags.some(tag => tag.id === id));
   renderProviders(); renderHistory();
@@ -562,14 +562,18 @@ async function refreshSystemProxy() {
   } finally { if (revision === state.networkRevision) $('refresh-system-proxy').disabled = false; }
 }
 function canLeaveSettingsPanel() {
-  if (state.tagSaving) return false;
+  if (state.tagSaving || state.recordsSaving || state.backgroundSaving) return false;
+  if (!$('background-settings').hidden && ($('degradation-background-enabled').value === 'true') !== state.degradationBackgroundEnabled) return confirm('后台运行设置尚未保存，是否放弃这些修改？');
+  if (!$('records-settings').hidden && $('degradation-record-limit').value !== String(state.degradationRecordLimit)) return confirm('检测记录设置尚未保存，是否放弃这些修改？');
   if (!$('reasoning-settings').hidden && $('reasoning-level').value !== state.reasoningLevel) return confirm('推理等级尚未保存，是否放弃这些修改？');
   if (!$('network-settings').hidden && JSON.stringify(networkFormValue()) !== state.savedNetworkSnapshot) return confirm('代理设置尚未保存，是否放弃这些修改？');
   return canLeaveProviderForm();
 }
 function setSettingsTab(tab) {
   if (tab === 'reasoning') { $('reasoning-level').value = state.reasoningLevel; $('reasoning-saved-status').textContent = ''; }
-  for (const name of ['providers', 'tags', 'storage', 'network', 'reasoning']) { $(name + '-settings').hidden = tab !== name; $(name + '-settings-tab').classList.toggle('active', tab === name); }
+  if (tab === 'records') { $('degradation-record-limit').value = state.degradationRecordLimit; $('records-saved-status').textContent = ''; }
+  if (tab === 'background') { $('degradation-background-enabled').value = String(state.degradationBackgroundEnabled); $('background-saved-status').textContent = ''; }
+  for (const name of ['providers', 'tags', 'storage', 'network', 'reasoning', 'records', 'background']) { $(name + '-settings').hidden = tab !== name; $(name + '-settings-tab').classList.toggle('active', tab === name); }
   $('settings-error').hidden = true; settingsModels.close();
 }
 function openSettings(tab = 'providers') {
@@ -633,6 +637,36 @@ $('storage-settings-tab').addEventListener('click', () => { if (canLeaveSettings
 $('network-settings-tab').addEventListener('click', safe(async () => { if (canLeaveSettingsPanel()) { fillNetwork(); setSettingsTab('network'); if (state.network.mode === 'system') await refreshSystemProxy(); } }));
 $('reasoning-settings-tab').addEventListener('click', () => { if (canLeaveSettingsPanel()) { $('reasoning-level').value = state.reasoningLevel; setSettingsTab('reasoning'); } });
 $('reasoning-form').addEventListener('submit', safe(async e => { e.preventDefault(); $('save-reasoning').disabled = true; try { await api('/api/settings', { reasoningLevel: $('reasoning-level').value }); await refreshState(); $('reasoning-saved-status').textContent = '已保存：' + state.reasoningLevel; toast('默认推理等级已保存'); } finally { $('save-reasoning').disabled = false; } }));
+$('background-settings-tab').addEventListener('click', () => { if (canLeaveSettingsPanel()) setSettingsTab('background'); });
+$('background-form').addEventListener('submit', safe(async e => {
+  e.preventDefault(); clearError();
+  if (state.backgroundSaving) return;
+  state.backgroundSaving = true; $('save-background').disabled = true; $('degradation-background-enabled').disabled = true;
+  $('background-saved-status').textContent = '';
+  try {
+    await api('/api/settings', { degradationBackgroundEnabled: $('degradation-background-enabled').value === 'true' });
+    await refreshState();
+    $('degradation-background-enabled').value = String(state.degradationBackgroundEnabled);
+    $('background-saved-status').textContent = state.degradationBackgroundEnabled ? '已保存：后台运行已开启' : '已保存：后台运行已关闭';
+    toast('后台运行设置已保存');
+  } finally { state.backgroundSaving = false; $('save-background').disabled = false; $('degradation-background-enabled').disabled = false; }
+}));
+$('records-settings-tab').addEventListener('click', () => { if (canLeaveSettingsPanel()) setSettingsTab('records'); });
+$('records-form').addEventListener('submit', safe(async e => {
+  e.preventDefault(); clearError();
+  if (state.recordsSaving) return;
+  const limit = Number($('degradation-record-limit').value);
+  if (!Number.isSafeInteger(limit) || limit < 1) throw new Error('检测记录保留数量需为有效的正整数。');
+  if (limit < state.degradationRecordLimit && !confirm('将最多保留最新 ' + limit + ' 条检测记录，超出的旧记录会被删除。是否保存？')) return;
+  state.recordsSaving = true; $('save-records').disabled = true; $('degradation-record-limit').disabled = true;
+  $('records-saved-status').textContent = '';
+  try {
+    await api('/api/settings', { degradationRecordLimit: limit }); await refreshState();
+    $('degradation-record-limit').value = state.degradationRecordLimit;
+    $('records-saved-status').textContent = '已保存：最多保留 ' + state.degradationRecordLimit + ' 条';
+    toast('检测记录设置已保存');
+  } finally { state.recordsSaving = false; $('save-records').disabled = false; $('degradation-record-limit').disabled = false; }
+}));
 $('network-mode').addEventListener('change', safe(async () => { clearError(); updateNetworkFields(); if ($('network-mode').value === 'system') await refreshSystemProxy(); }));
 $('refresh-system-proxy').addEventListener('click', safe(refreshSystemProxy));
 $('network-form').addEventListener('submit', safe(async e => {

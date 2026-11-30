@@ -10,8 +10,10 @@ import { resultFilename, nextGenerationNumber } from './lib/filenames.mjs';
 import { DEFAULT_NETWORK, normalizeNetwork, createProviderFetch, systemProxyStatus } from './lib/network.mjs';
 import { validateProvider, listModels, generate, cleanHTML, safeError } from './lib/providers.mjs';
 import { auditRequest, auditPrefix, auditFollowup, summarizeSamples, validateAudit } from './lib/cache-audit.mjs';
-import { COIN_QUESTION, STRICT_INSTRUCTIONS, ANALYSIS_INSTRUCTIONS, gradeAnswer, validateCheck } from './lib/degradation.mjs';
+import { GEM_IT_QUESTION, IT_STRICT_INSTRUCTIONS, IT_ANALYSIS_INSTRUCTIONS, COIN_JA_QUESTION, COIN_RU_QUESTION, STRICT_INSTRUCTIONS, ANALYSIS_INSTRUCTIONS, JA_STRICT_INSTRUCTIONS, JA_ANALYSIS_INSTRUCTIONS, RU_STRICT_INSTRUCTIONS, RU_ANALYSIS_INSTRUCTIONS, gradeAnswer, validateCheck } from './lib/degradation.mjs';
 import { setTimeout as delay } from 'node:timers/promises';
+import { createDegradationRunner } from './lib/degradation-runner.mjs';
+import { toBeijingISO, normalizeDegradationRecord } from './public/beijing-time.js';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const MAX_CODE = 8 * 1024 * 1024;
@@ -54,11 +56,31 @@ export async function createApp(options = {}) {
   let config = await jsonFile(configFile, { providers: [], selectedProviderId: '', outputDir: options.outputDir || path.join(ROOT, 'results') });
   config.network = normalizeNetwork(config.network || DEFAULT_NETWORK);
   if (!['low', 'medium', 'high', 'xhigh', 'max'].includes(config.reasoningLevel)) config.reasoningLevel = 'high';
+  if (!Number.isSafeInteger(config.degradationRecordLimit) || config.degradationRecordLimit < 1) config.degradationRecordLimit = 500;
+  config.degradationBackgroundEnabled = config.degradationBackgroundEnabled === true;
   config.tags ??= [];
-  const providerFetch = createProviderFetch(() => config.network, options.readSystemProxy);
+  const serviceController = new AbortController(), activeControllers = new Set();
+  const fetchProvider = createProviderFetch(() => config.network, options.readSystemProxy);
+  const providerFetch = (url, init = {}) => fetchProvider(url, { ...init, signal: init.signal ? AbortSignal.any([init.signal, serviceController.signal]) : serviceController.signal });
+  let stopping = false, shutdownTask;
   let history = await jsonFile(historyFile, []);
   const token = randomBytes(32).toString('hex');
   let pending = Promise.resolve(), busy = false, browseBusy = false, auditBusy = false, degradationBusy = false;
+  const degradationRecordsFile = path.join(dataDir, 'degradation-records.json');
+  const storedDegradationRecords = await jsonFile(degradationRecordsFile, []);
+  const normalizedDegradationRecords = storedDegradationRecords.map(normalizeDegradationRecord);
+  if (normalizedDegradationRecords.some((record, i) => record !== storedDegradationRecords[i])) await atomic(degradationRecordsFile, normalizedDegradationRecords);
+  let degradationRecords = normalizedDegradationRecords.slice(0, config.degradationRecordLimit);
+  let degradationRecordsRevision = randomUUID();
+  const degradationRunner = createDegradationRunner({
+    checkRound: checkDegradationRound,
+    isBusy: () => busy || auditBusy || degradationBusy,
+    setBusy: value => { degradationBusy = value; },
+    saveSample: sample => locked(async () => {
+      const next = [sample, ...degradationRecords].slice(0, config.degradationRecordLimit);
+      await atomic(degradationRecordsFile, next); degradationRecords = next; degradationRecordsRevision = randomUUID();
+    })
+  });
   const previews = new Map();
   function locked(work) { const result = pending.then(work); pending = result.catch(() => {}); return result; }
   async function persistConfig(next) { await atomic(configFile, next); config = next; }
@@ -85,6 +107,48 @@ export async function createApp(options = {}) {
     });
   }
   function provider(id) { const p = config.providers.find(x => x.id === id); if (!p) throw new Error('请先配置并选择供应商。'); return p; }
+  async function checkDegradationRound(input, providers, stopSignal, onSample) {
+    const outcomes = await Promise.allSettled(providers.map(async p => {
+      let key = '', sample, succeeded = true;
+      try {
+        key = await unseal(p.encryptedKey);
+        const japanese = input.questionId === COIN_JA_QUESTION.id;
+        const russian = input.questionId === COIN_RU_QUESTION.id;
+        const italian = input.questionId === GEM_IT_QUESTION.id;
+        const system = italian
+          ? (input.mode === 'strict' ? IT_STRICT_INSTRUCTIONS : IT_ANALYSIS_INSTRUCTIONS)
+          : russian
+          ? (input.mode === 'strict' ? RU_STRICT_INSTRUCTIONS : RU_ANALYSIS_INSTRUCTIONS)
+          : japanese
+            ? (input.mode === 'strict' ? JA_STRICT_INSTRUCTIONS : JA_ANALYSIS_INSTRUCTIONS)
+            : (input.mode === 'strict' ? STRICT_INSTRUCTIONS : ANALYSIS_INSTRUCTIONS);
+        const requestPrompt = system + (italian ? '\n\nProblema:\n' : russian ? '\n\nЗадача:\n' : japanese ? '\n\n【問題】\n' : '\n\n【检测题目】\n') + input.question + (italian ? '\n\nFornisci la risposta.' : russian ? '\n\nДайте ответ.' : japanese ? '\n\n回答してください。' : '\n\n请作答。');
+        const started = Date.now();
+        const signal = AbortSignal.any([stopSignal, AbortSignal.timeout(120000)]);
+        const result = await auditRequest(p, key, [{ role: 'user', content: requestPrompt }], input.maxTokens, signal, providerFetch, system);
+        signal.throwIfAborted();
+        const answer = (result.reply || []).map(item => {
+          if (typeof item.content === 'string') return item.content;
+          if (Array.isArray(item.content)) return item.content.filter(block => ['text', 'output_text'].includes(block.type)).map(block => block.text || '').join('');
+          if (Array.isArray(item.parts)) return item.parts.filter(part => part.text && !part.thought).map(part => part.text).join('');
+          return '';
+        }).join('\n').trim();
+        const grade = result.truncated
+          ? { status: 'review', reason: '模型输出被截断，需提高输出上限后重新检测。' }
+          : gradeAnswer(answer, input.expected, input.mode);
+        sample = { providerId: p.id, providerName: p.name, model: p.model, createdAt: toBeijingISO(), elapsedMs: Date.now() - started, usage: redactUsage(result.usage, key), answer: answer.slice(0, 30000), grade };
+      } catch (e) {
+        if (stopSignal.aborted) return false;
+        succeeded = false;
+        sample = { providerId: p.id, providerName: p.name, model: p.model, createdAt: toBeijingISO(), error: safeError(e, key), grade: { status: 'error', reason: safeError(e, key) } };
+      }
+      await onSample(sample);
+      return succeeded;
+    }));
+    const failed = outcomes.find(result => result.status === 'rejected');
+    if (failed) throw failed.reason;
+    return outcomes.map(result => result.value);
+  }
   const server = http.createServer(async (req, res) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'no-referrer');
@@ -97,8 +161,14 @@ export async function createApp(options = {}) {
     if ((req.headers.origin && req.headers.origin !== origin) || req.headers['sec-fetch-site'] === 'cross-site') return send(res, 403, { error: '不接受其他网页的请求。' });
     const url = new URL(req.url, origin);
     if (req.method !== 'GET' && (req.method !== 'POST' || req.headers['x-local-token'] !== token)) return send(res, 403, { error: '页面凭证已失效，请刷新。' });
+    if (stopping) return send(res, 503, { error: '后台服务正在退出。' });
     try {
-      if (req.method === 'GET' && url.pathname === '/api/state') return send(res, 200, { appId: 'html-studio', capabilities: { batchGeneration: true, cacheAudit: true, degradationCheck: true }, busy, auditBusy, degradationBusy, token, providers: config.providers.map(publicProvider), tags: config.tags, selectedProviderId: config.selectedProviderId, outputDir: config.outputDir, network: config.network, reasoningLevel: config.reasoningLevel, presets: PRESETS, history: history.map(publicRecord) });
+      if (req.method === 'POST' && url.pathname === '/api/service/stop') {
+        await body(req);
+        res.once('finish', () => { setImmediate(() => { void shutdown(); }); });
+        return send(res, 202, { ok: true });
+      }
+      if (req.method === 'GET' && url.pathname === '/api/state') return send(res, 200, { appId: 'html-studio', processId: process.pid, capabilities: { batchGeneration: true, cacheAudit: true, degradationCheck: true, degradationBackground: true, serviceShutdown: true }, busy, auditBusy, degradationBusy, token, providers: config.providers.map(publicProvider), tags: config.tags, selectedProviderId: config.selectedProviderId, outputDir: config.outputDir, network: config.network, reasoningLevel: config.reasoningLevel, degradationRecordLimit: config.degradationRecordLimit, degradationBackgroundEnabled: config.degradationBackgroundEnabled, degradationPlan: degradationRunner.snapshot(), presets: PRESETS, history: history.map(publicRecord) });
       if (req.method === 'GET' && url.pathname === '/api/network') return send(res, 200, { network: config.network, system: await systemProxyStatus(options.readSystemProxy) });
       if (req.method === 'POST' && url.pathname === '/api/provider') {
         const input = await body(req);
@@ -162,6 +232,15 @@ export async function createApp(options = {}) {
             if (!['low', 'medium', 'high', 'xhigh', 'max'].includes(input.reasoningLevel)) throw new Error('推理等级无效。');
             next.reasoningLevel = input.reasoningLevel;
           }
+          if ('degradationBackgroundEnabled' in input) {
+            if (typeof input.degradationBackgroundEnabled !== 'boolean') throw new Error('后台运行设置需为开启或关闭。');
+            if (degradationBusy && input.degradationBackgroundEnabled !== config.degradationBackgroundEnabled) throw new Error('请先停止检测计划，再修改后台运行设置。');
+            next.degradationBackgroundEnabled = input.degradationBackgroundEnabled;
+          }
+          if ('degradationRecordLimit' in input) {
+            if (!Number.isSafeInteger(input.degradationRecordLimit) || input.degradationRecordLimit < 1) throw new Error('检测记录保留数量需为有效的正整数。');
+            next.degradationRecordLimit = input.degradationRecordLimit;
+          }
           if ('outputDir' in input) {
             if (typeof input.outputDir !== 'string' || !path.isAbsolute(input.outputDir.trim())) throw new Error('请填写完整的本地文件夹路径。');
             next.outputDir = path.resolve(input.outputDir.trim());
@@ -169,7 +248,12 @@ export async function createApp(options = {}) {
             const probe = path.join(next.outputDir, '.' + randomUUID() + '.write-test');
             await fs.writeFile(probe, '', { flag: 'wx' }); await fs.unlink(probe);
           }
-          await persistConfig(next); send(res, 200, { outputDir: config.outputDir, selectedProviderId: config.selectedProviderId, network: config.network, reasoningLevel: config.reasoningLevel });
+          await persistConfig(next);
+          if (degradationRecords.length > config.degradationRecordLimit) {
+            const records = degradationRecords.slice(0, config.degradationRecordLimit);
+            await atomic(degradationRecordsFile, records); degradationRecords = records; degradationRecordsRevision = randomUUID();
+          }
+          send(res, 200, { outputDir: config.outputDir, selectedProviderId: config.selectedProviderId, network: config.network, reasoningLevel: config.reasoningLevel, degradationRecordLimit: config.degradationRecordLimit, degradationBackgroundEnabled: config.degradationBackgroundEnabled });
         });
       }
       if (req.method === 'POST' && url.pathname === '/api/browse') {
@@ -192,46 +276,44 @@ export async function createApp(options = {}) {
         try { return send(res, 200, { models: await listModels(p, key, AbortSignal.timeout(30000), providerFetch) }); }
         catch (e) { throw new Error(safeError(e, key)); }
       }
+      if (req.method === 'GET' && url.pathname === '/api/degradation-plan') {
+        return send(res, 200, { plan: degradationRunner.snapshot(), recordsRevision: degradationRecordsRevision, ...(url.searchParams.get('recordsRevision') === degradationRecordsRevision ? {} : { records: degradationRecords }) });
+      }
+      if (req.method === 'POST' && url.pathname === '/api/degradation-records/clear') {
+        await body(req);
+        return await locked(async () => {
+          await atomic(degradationRecordsFile, []); degradationRecords = []; degradationRecordsRevision = randomUUID();
+          send(res, 200, { ok: true });
+        });
+      }
+      if (req.method === 'POST' && url.pathname === '/api/degradation-plan/stop') {
+        await body(req);
+        return send(res, 200, { plan: await degradationRunner.stop() });
+      }
+      if (req.method === 'POST' && url.pathname === '/api/degradation-plan') {
+        const input = validateCheck(await body(req));
+        if (!config.degradationBackgroundEnabled) throw new Error('请先在设置中开启降智检测后台运行。');
+        if (busy || auditBusy || degradationBusy) return send(res, 409, { error: '已有任务正在运行，请等待完成或先停止。' });
+        const providers = input.providerIds.map(id => ({ ...provider(id), reasoningLevel: config.reasoningLevel }));
+        if (providers.some(p => !p.encryptedKey)) throw new Error('所选供应商缺少 API 密钥。');
+        return send(res, 202, { plan: degradationRunner.start(input, providers) });
+      }
       if (req.method === 'POST' && url.pathname === '/api/degradation-check') {
         if (busy || auditBusy || degradationBusy) return send(res, 409, { error: '已有任务正在运行，请等待完成或先停止。' });
         const input = validateCheck(await body(req));
         const providers = input.providerIds.map(id => ({ ...provider(id), reasoningLevel: config.reasoningLevel }));
         if (providers.some(p => !p.encryptedKey)) throw new Error('所选供应商缺少 API 密钥。');
+        if (busy || auditBusy || degradationBusy) return send(res, 409, { error: '已有任务正在运行，请等待完成或先停止。' });
         degradationBusy = true;
-        const controller = new AbortController();
+        const controller = new AbortController(); activeControllers.add(controller);
         const close = () => controller.abort(); res.on('close', close);
         const event = value => { if (!res.destroyed) res.write(JSON.stringify(value) + '\n'); };
         try {
           res.writeHead(200, { 'Content-Type': 'application/x-ndjson; charset=utf-8', 'X-Accel-Buffering': 'no' });
-          event({ type: 'start', providers: providers.map(p => ({ id: p.id, name: p.name, model: p.model })), question: input.questionId === COIN_QUESTION.id ? COIN_QUESTION.name : input.question.slice(0, 100), mode: input.mode });
-          const outcomes = await Promise.all(providers.map(async p => {
-            let key = '';
-            try {
-              key = await unseal(p.encryptedKey);
-              const system = input.mode === 'strict' ? STRICT_INSTRUCTIONS : ANALYSIS_INSTRUCTIONS;
-              const requestPrompt = system + '\n\n【检测题目】\n' + input.question + '\n\n请作答。';
-              const started = Date.now();
-              const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(120000)]);
-              const result = await auditRequest(p, key, [{ role: 'user', content: requestPrompt }], input.maxTokens, signal, providerFetch);
-              signal.throwIfAborted();
-              const answer = (result.reply || []).map(item => {
-                if (typeof item.content === 'string') return item.content;
-                if (Array.isArray(item.content)) return item.content.filter(block => block.type === 'text').map(block => block.text || '').join('');
-                if (Array.isArray(item.parts)) return item.parts.filter(part => part.text && !part.thought).map(part => part.text).join('');
-                return '';
-              }).join('\n').trim();
-              const grade = gradeAnswer(answer, input.expected, input.mode);
-              const sample = { providerId: p.id, providerName: p.name, model: p.model, createdAt: new Date().toISOString(), elapsedMs: Date.now() - started, usage: redactUsage(result.usage, key), answer: answer.slice(0, 30000), grade };
-              event({ type: 'result', sample });
-              return true;
-            } catch (e) {
-              if (controller.signal.aborted) return false;
-              event({ type: 'result', sample: { providerId: p.id, providerName: p.name, model: p.model, createdAt: new Date().toISOString(), error: safeError(e, key), grade: { status: 'error', reason: safeError(e, key) } } });
-              return false;
-            }
-          }));
+          event({ type: 'start', providers: providers.map(p => ({ id: p.id, name: p.name, model: p.model })), question: input.questionName, mode: input.mode });
+          const outcomes = await checkDegradationRound(input, providers, controller.signal, sample => event({ type: 'result', sample }));
           if (!controller.signal.aborted) event({ type: 'done', succeeded: outcomes.filter(Boolean).length, failed: outcomes.filter(ok => !ok).length });
-        } finally { res.off('close', close); degradationBusy = false; if (!res.writableEnded) res.end(); }
+        } finally { activeControllers.delete(controller); res.off('close', close); degradationBusy = false; if (!res.writableEnded) res.end(); }
         return;
       }
       if (req.method === 'POST' && url.pathname === '/api/cache-audit') {
@@ -240,7 +322,7 @@ export async function createApp(options = {}) {
         const providers = input.providerIds.map(id => ({ ...provider(id), reasoningLevel: config.reasoningLevel }));
         if (busy || auditBusy || degradationBusy) return send(res, 409, { error: '已有任务正在运行，请等待完成或先停止。' });
         auditBusy = true;
-        const controller = new AbortController();
+        const controller = new AbortController(); activeControllers.add(controller);
         const close = () => controller.abort(); res.on('close', close);
         const event = value => { if (!res.destroyed) res.write(JSON.stringify(value) + '\n'); };
         try {
@@ -281,7 +363,7 @@ export async function createApp(options = {}) {
             }
           }));
           if (!controller.signal.aborted) event({ type: 'done' });
-        } finally { res.off('close', close); auditBusy = false; if (!res.writableEnded) res.end(); }
+        } finally { activeControllers.delete(controller); res.off('close', close); auditBusy = false; if (!res.writableEnded) res.end(); }
         return;
       }
       if (req.method === 'POST' && url.pathname === '/api/generate') {
@@ -294,7 +376,7 @@ export async function createApp(options = {}) {
         if (busy || auditBusy || degradationBusy) return send(res, 409, { error: '已有任务正在运行，请等待完成或先停止。' });
         if (typeof input.prompt !== 'string' || !input.prompt.trim() || input.prompt.length > 30000) throw new Error('请输入需求，最多 30000 个字符。');
         busy = true;
-        const controller = new AbortController();
+        const controller = new AbortController(); activeControllers.add(controller);
         const close = () => controller.abort(); res.on('close', close);
         const event = value => { if (!res.destroyed) res.write(JSON.stringify(value) + '\n'); };
         try {
@@ -328,7 +410,7 @@ export async function createApp(options = {}) {
             } finally { clearTimeout(timer); }
           }));
           if (batch) event({ type: 'batch_done', total: providers.length, succeeded: outcomes.filter(Boolean).length, failed: outcomes.filter(ok => !ok).length });
-        } finally { res.off('close', close); busy = false; if (!res.writableEnded) res.end(); }
+        } finally { activeControllers.delete(controller); res.off('close', close); busy = false; if (!res.writableEnded) res.end(); }
         return;
       }
       if (req.method === 'POST' && url.pathname === '/api/history/delete') {
@@ -387,7 +469,7 @@ export async function createApp(options = {}) {
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Content-Security-Policy': "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none'; frame-src 'none'; worker-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'" });
         res.end(preview.code); return;
       }
-      const files = { '/': ['index.html', 'text/html'], '/app.js': ['app.js', 'text/javascript'], '/model-picker.js': ['model-picker.js', 'text/javascript'], '/model-picker.css': ['model-picker.css', 'text/css'], '/cache-audit.js': ['cache-audit.js', 'text/javascript'], '/degradation.js': ['degradation.js', 'text/javascript'], '/degradation.css': ['degradation.css', 'text/css'], '/cache-audit.css': ['cache-audit.css', 'text/css'], '/styles.css': ['styles.css', 'text/css'], '/icon.svg': ['icon.svg', 'image/svg+xml'] };
+      const files = { '/': ['index.html', 'text/html'], '/app.js': ['app.js', 'text/javascript'], '/model-picker.js': ['model-picker.js', 'text/javascript'], '/model-picker.css': ['model-picker.css', 'text/css'], '/cache-audit.js': ['cache-audit.js', 'text/javascript'], '/degradation.js': ['degradation.js', 'text/javascript'], '/beijing-time.js': ['beijing-time.js', 'text/javascript'], '/degradation.css': ['degradation.css', 'text/css'], '/cache-audit.css': ['cache-audit.css', 'text/css'], '/styles.css': ['styles.css', 'text/css'], '/icon.svg': ['icon.svg', 'image/svg+xml'] };
       if (req.method === 'GET' && files[url.pathname]) {
         const [file, mime] = files[url.pathname];
         res.writeHead(200, { 'Content-Type': mime + '; charset=utf-8' });
@@ -396,8 +478,21 @@ export async function createApp(options = {}) {
       send(res, 404, { error: '找不到此页面。' });
     } catch (e) { if (!res.headersSent) send(res, 400, { error: safeError(e) }); else res.end(); }
   });
+  function shutdown() {
+    if (shutdownTask) return shutdownTask;
+    stopping = true;
+    serviceController.abort();
+    for (const controller of activeControllers) controller.abort();
+    shutdownTask = (async () => {
+      await degradationRunner.stop();
+      await pending;
+      await new Promise(resolve => { server.close(resolve); server.closeAllConnections(); });
+    })();
+    return shutdownTask;
+  }
+  server.on('close', () => { void degradationRunner.stop(); });
   server.requestTimeout = 0;
-  return { server, token, async listen(port = 0) { await new Promise((resolve, reject) => { server.once('error', reject); server.listen(port, '127.0.0.1', resolve); }); return 'http://127.0.0.1:' + server.address().port; } };
+  return { server, token, shutdown, async listen(port = 0) { await new Promise((resolve, reject) => { server.once('error', reject); server.listen(port, '127.0.0.1', resolve); }); return 'http://127.0.0.1:' + server.address().port; } };
 }
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const app = await createApp();
@@ -413,6 +508,10 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     } catch { console.error('端口已被其他程序占用，请换一个 PORT 后启动。'); process.exit(1); }
   }
   console.log('HTML Studio：' + url);
+  if (app.server.listening && process.platform === 'win32' && process.env.HTML_STUDIO_NO_TRAY !== '1') {
+    const tray = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-STA', '-ExecutionPolicy', 'Bypass', '-File', path.join(ROOT, 'lib', 'studio-tray.ps1'), '-ServerProcessId', String(process.pid), '-Port', String(app.server.address().port)], { windowsHide: true, stdio: 'ignore' });
+    tray.on('error', e => { console.error('系统托盘启动失败：' + e.message); }); tray.unref();
+  }
   if (process.argv.includes('--open')) {
     const browser = spawn('cmd.exe', ['/c', 'start', '', url], { windowsHide: true, stdio: 'ignore' }); browser.on('error', () => {}); browser.unref();
   }

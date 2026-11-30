@@ -3,12 +3,15 @@ $ErrorActionPreference = 'Stop'
 $nodePath = (Get-Command node.exe).Source
 $temp = Join-Path ([IO.Path]::GetTempPath()) ([Guid]::NewGuid().ToString())
 $oldDataDir = $env:HTML_STUDIO_DATA_DIR
+$oldNoTray = $env:HTML_STUDIO_NO_TRAY
+$env:HTML_STUDIO_NO_TRAY = '1'
 $env:HTML_STUDIO_DATA_DIR = $temp
 $script:started = @()
 $script:opened = @()
 $script:failBrowser = $false
 $script:sourceWriteTime = $null
 $script:reportedBusy = $null
+$script:reportedDegradationBusy = $null
 $script:omitBusy = $false
 $script:readSourceWriteTime = ${function:Get-StudioSourceWriteTime}
 $script:readState = ${function:Get-StudioState}
@@ -20,6 +23,7 @@ function Get-StudioState([string]$Url) {
   $state = & $script:readState $Url
   if ($state -and $script:omitBusy) { $state.PSObject.Properties.Remove('busy') }
   if ($state -and $null -ne $script:reportedBusy) { $state.busy = $script:reportedBusy }
+  if ($state -and $null -ne $script:reportedDegradationBusy) { $state.degradationBusy = $script:reportedDegradationBusy }
   return $state
 }
 function Start-Process {
@@ -80,13 +84,21 @@ try {
   $script:sourceWriteTime = [DateTime]::UtcNow
   $script:reportedBusy = $true
   $startedBefore = $script:started.Count
-  $caught = $false
-  try { Start-HtmlStudio -NodePath $nodePath -Port $port } catch { $caught = $true }
-  Assert $caught 'Busy outdated server was not blocked'
+  $openedBefore = $script:opened.Count
+  Start-HtmlStudio -NodePath 'C:\missing-node.exe' -Port $port
+  Assert ($script:opened.Count -eq ($openedBefore + 1)) 'Active generation blocked reopening the page'
   Assert (-not $oldProcess.HasExited) 'Busy server was terminated'
   Assert ($script:started.Count -eq $startedBefore) 'Busy server was replaced'
   $script:reportedBusy = $null
-  Write-Output 'PASS: active generation prevents automatic restart'
+  Write-Output 'PASS: active generation reopens browser without restarting server'
+  $script:reportedDegradationBusy = $true
+  $openedBefore = $script:opened.Count
+  Start-HtmlStudio -NodePath 'C:\missing-node.exe' -Port $port
+  Assert ($script:opened.Count -eq ($openedBefore + 1)) 'Background detection blocked reopening the page'
+  Assert (-not $oldProcess.HasExited) 'Active degradation server was terminated'
+  Assert ($script:started.Count -eq $startedBefore) 'Active degradation server was replaced'
+  $script:reportedDegradationBusy = $null
+  Write-Output 'PASS: active background detection reopens browser without restarting server'
   $before = Get-StudioState "http://127.0.0.1:$port"
   Start-HtmlStudio -NodePath $nodePath -Port $port
   Assert $oldProcess.HasExited 'Outdated server did not exit'
@@ -103,5 +115,6 @@ try {
 } finally {
   foreach ($p in $script:started) { if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue; $p.WaitForExit() } }
   $env:HTML_STUDIO_DATA_DIR = $oldDataDir
+  $env:HTML_STUDIO_NO_TRAY = $oldNoTray
   Remove-Item -LiteralPath $temp -Recurse -Force -ErrorAction SilentlyContinue
 }

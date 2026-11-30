@@ -28,6 +28,106 @@ try {
   await evaluate('document.getElementById("degradation-nav").click()'); await sleep(300);
   assert.equal(await evaluate('document.getElementById("degradation-view").hidden'),false);
   assert.equal(await evaluate('document.getElementById("degradation-mode").value'),'analysis');
+  assert.equal(await evaluate('document.getElementById("degradation-question-select").value'), 'coin-blind-touch-ru');
+  assert.deepEqual(await evaluate('Array.from(document.getElementById("degradation-question-select").options, option => option.value)'), ['coin-blind-touch-ja', 'coin-blind-touch-ru', 'coin-blind-touch', 'gem-blind-box-it', 'custom']);
+  const selection = () => evaluate(`({ count: document.getElementById('degradation-selection-count').textContent, label: document.getElementById('degradation-select-all').textContent, disabled: document.getElementById('degradation-select-all').disabled, ids: Array.from(document.querySelectorAll('#degradation-provider-list input:checked'), input => input.value) })`);
+  const clickAll = () => evaluate("document.getElementById('degradation-select-all').click()");
+  assert.deepEqual(await selection(), { count: '已选 0 家', label: '全选', disabled: true, ids: [] });
+  await evaluate(`
+    window.studioState.providers = [
+      { id: 'browser-test', name: '测试供应商', model: 'test', hasKey: true },
+      { id: 'browser-second', name: '第二家供应商', model: 'test-2', hasKey: true },
+      { id: 'browser-no-key', name: '未配置密钥', model: 'test', hasKey: false }
+    ];
+    document.dispatchEvent(new Event('studio-state-change'));
+  `);
+  assert.deepEqual(await selection(), { count: '已选 0 家', label: '全选', disabled: false, ids: [] });
+  await clickAll();
+  assert.deepEqual(await selection(), { count: '已选 3 家', label: '取消全选', disabled: false, ids: ['browser-test', 'browser-second', 'browser-no-key'] });
+  await evaluate("document.querySelector('#degradation-provider-list input').click()");
+  assert.deepEqual(await selection(), { count: '已选 2 家', label: '全选', disabled: false, ids: ['browser-second', 'browser-no-key'] });
+  await clickAll();
+  assert.equal((await selection()).label, '取消全选');
+  await evaluate("document.dispatchEvent(new Event('studio-state-change'))");
+  assert.equal((await selection()).count, '已选 3 家');
+  await evaluate("window.studioState.providers.pop(); document.dispatchEvent(new Event('studio-state-change'))");
+  assert.deepEqual(await selection(), { count: '已选 2 家', label: '取消全选', disabled: false, ids: ['browser-test', 'browser-second'] });
+  await evaluate("window.studioState.providers.push({ id: 'browser-new', name: '新增供应商', model: 'test', hasKey: true }); document.dispatchEvent(new Event('studio-state-change'))");
+  assert.equal((await selection()).label, '全选');
+  assert.equal((await selection()).count, '已选 2 家');
+  await clickAll(); await clickAll();
+  assert.deepEqual(await selection(), { count: '已选 0 家', label: '全选', disabled: false, ids: [] });
+  await evaluate("window.studioState.providers = []; document.dispatchEvent(new Event('studio-state-change'))");
+  assert.deepEqual(await selection(), { count: '已选 0 家', label: '全选', disabled: true, ids: [] });
+  await evaluate(`
+    window.studioState.providers = [
+      { id: 'browser-test', name: '测试供应商', model: 'test', hasKey: true },
+      { id: 'browser-second', name: '第二家供应商', model: 'test-2', hasKey: true }
+    ];
+    document.dispatchEvent(new Event('studio-state-change'));
+    document.getElementById('degradation-select-all').click();
+    window.originalFetch = window.fetch;
+    window.checkRequests = [];
+    window.fetch = (url, options) => {
+      if (url !== '/api/degradation-check') return window.originalFetch(url, options);
+      window.checkRequests.push(JSON.parse(options.body));
+      return Promise.resolve(new Response(JSON.stringify({ type: 'done' }) + '\\n', { headers: { 'Content-Type': 'application/x-ndjson' } }));
+    };
+    document.getElementById('degradation-start').value = '2026-01-01T00:00';
+    document.getElementById('degradation-rounds').value = '1';
+    document.getElementById('degradation-form').requestSubmit();
+  `);
+  for(let i=0;i<100;i++){if(await evaluate('window.checkRequests.length === 1 && !document.getElementById("degradation-start-button").disabled'))break;await sleep(50)}
+  assert.equal(await evaluate('window.checkRequests[0]?.questionId'), 'coin-blind-touch-ru');
+  assert.deepEqual(await evaluate('window.checkRequests[0]?.providerIds'), ['browser-test', 'browser-second']);
+  await evaluate(`{
+    const select = document.getElementById('degradation-question-select');
+    select.value = 'custom'; select.dispatchEvent(new Event('change'));
+  }`);
+  assert.equal(await evaluate('document.getElementById("degradation-custom-fields").hidden'), false);
+  await evaluate(`{
+    const select = document.getElementById('degradation-question-select');
+    select.value = 'coin-blind-touch'; select.dispatchEvent(new Event('change'));
+    document.getElementById('degradation-form').requestSubmit();
+  }`);
+  for(let i=0;i<100;i++){if(await evaluate('window.checkRequests.length === 2 && !document.getElementById("degradation-start-button").disabled'))break;await sleep(50)}
+  assert.equal(await evaluate('window.checkRequests[1]?.questionId'), 'coin-blind-touch');
+  assert.equal(await evaluate('document.getElementById("degradation-custom-fields").hidden'), true);
+  for (const [index, mode] of ['analysis', 'strict'].entries()) {
+    await evaluate(`{
+      const select = document.getElementById('degradation-question-select');
+      select.value = 'coin-blind-touch-ru'; select.dispatchEvent(new Event('change'));
+      document.getElementById('degradation-mode').value = '${mode}';
+      document.getElementById('degradation-form').requestSubmit();
+    }`);
+    for (let i = 0; i < 100; i++) {
+      if (await evaluate(`window.checkRequests.length === ${index + 3} && !document.getElementById('degradation-start-button').disabled`)) break;
+      await sleep(50);
+    }
+    assert.equal(await evaluate(`window.checkRequests[${index + 2}]?.questionId`), 'coin-blind-touch-ru');
+    assert.equal(await evaluate(`window.checkRequests[${index + 2}]?.mode`), mode);
+    assert.equal(await evaluate('document.getElementById("degradation-custom-fields").hidden'), true);
+  }
+  for (const [index, mode] of ['analysis', 'strict'].entries()) {
+    await evaluate(`{
+      const select = document.getElementById('degradation-question-select');
+      select.value = 'gem-blind-box-it'; select.dispatchEvent(new Event('change'));
+      document.getElementById('degradation-mode').value = '${mode}';
+      document.getElementById('degradation-form').requestSubmit();
+    }`);
+    for (let i = 0; i < 100; i++) {
+      if (await evaluate(`window.checkRequests.length === ${index + 5} && !document.getElementById('degradation-start-button').disabled`)) break;
+      await sleep(50);
+    }
+    assert.equal(await evaluate(`window.checkRequests[${index + 4}]?.questionId`), 'gem-blind-box-it');
+    assert.equal(await evaluate(`window.checkRequests[${index + 4}]?.expected`), 22);
+    assert.equal(await evaluate(`window.checkRequests[${index + 4}]?.mode`), mode);
+    assert.equal(await evaluate('document.getElementById("degradation-custom-fields").hidden'), true);
+  }
+  await evaluate(`{
+    window.fetch = window.originalFetch;
+    document.getElementById('degradation-mode').value = 'analysis';
+  }`);
   assert.ok(await evaluate('document.getElementById("degradation-start").value'),'默认开始时间应已填写');
   const outputDir=path.resolve('.test-output'); await fs.mkdir(outputDir,{recursive:true});
   const shot=async name=>{const result=await sessionCall('Page.captureScreenshot',{format:'png',captureBeyondViewport:false});await fs.writeFile(path.join(outputDir,name+'.png'),Buffer.from(result.data,'base64'))};
@@ -48,10 +148,11 @@ try {
   assert.equal(await evaluate('document.getElementById("settings-dialog").scrollWidth <= document.getElementById("settings-dialog").clientWidth'),true);
   await shot('reasoning-mobile');
   await evaluate('document.getElementById("close-settings").click()'); await sessionCall('Page.reload');
-  for(let i=0;i<100;i++){if(await evaluate('Boolean(window.studioState?.token)'))break;await sleep(100)}
+  for(let i=0;i<100;i++){if(await evaluate('performance.getEntriesByType("navigation")[0]?.type === "reload" && document.readyState === "complete" && Boolean(window.studioState?.token)'))break;await sleep(100)}
+  assert.equal(await evaluate('document.getElementById("degradation-question-select").value'), 'coin-blind-touch-ru');
   await evaluate('document.getElementById("settings-button").click(); document.getElementById("reasoning-settings-tab").click()');
   assert.equal(await evaluate('document.getElementById("reasoning-level").value'), 'max');
-  console.log('浏览器检查通过：降智检测页、默认推理等级 high、五档选择、保存、重新打开、刷新后保留和手机布局。截图：.test-output/reasoning-desktop.png、.test-output/reasoning-mobile.png');
+  console.log('浏览器检查通过：供应商全选/取消全选、单项勾选、列表更新、空列表、全选提交、俄语题默认、中文备选、俄语和意大利语两种模式提交、预设请求、自定义切换、推理等级保存、刷新后保留和手机布局。截图：.test-output/degradation-desktop.png、.test-output/degradation-mobile.png、.test-output/reasoning-desktop.png、.test-output/reasoning-mobile.png');
 } finally {
   if(ws) { try {ws.send(JSON.stringify({id:999999,method:'Browser.close'}));} catch {} ws.close(); }
   if(chrome&&chrome.exitCode===null) await new Promise(resolve=>execFile('taskkill.exe',['/pid',String(chrome.pid),'/T','/F'],()=>resolve()));

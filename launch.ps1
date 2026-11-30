@@ -37,7 +37,7 @@ function Assert-StudioIdle([string]$Url) {
   $state = Get-StudioState $Url
   if (-not $state) { throw '无法确认程序是否正在生成，请稍后重试启动。' }
   if ($state.PSObject.Properties.Name -contains 'busy') {
-    if ($state.busy -or $state.auditBusy) { throw '当前任务正在运行，请等待完成或点击停止后，再重新启动以加载更新。' }
+    if ($state.busy -or $state.auditBusy -or $state.degradationBusy) { throw '当前任务正在运行，请等待完成或点击停止后，再重新启动以加载更新。' }
     return
   }
   # Empty prompts are rejected before calling any supplier, including in older versions.
@@ -53,6 +53,15 @@ function Assert-StudioIdle([string]$Url) {
   throw '无法确认程序是否正在生成，请稍后重试启动。'
 }
 
+function Start-StudioTray([int]$Port) {
+  if ($env:HTML_STUDIO_NO_TRAY -eq '1') { return }
+  $server = Get-StudioServerProcess $Port
+  $process = Get-Process -Id $server.ProcessId -ErrorAction Stop
+  $trayPath = Join-Path $StudioRoot 'lib\studio-tray.ps1'
+  $arguments = '-NoProfile -NonInteractive -STA -ExecutionPolicy Bypass -File "' + $trayPath + '" -ServerProcessId ' + $process.Id + ' -ServerStartTicks ' + $process.StartTime.ToUniversalTime().Ticks + ' -Port ' + $Port
+  Start-Process -FilePath 'powershell.exe' -ArgumentList $arguments -WorkingDirectory $StudioRoot -WindowStyle Hidden | Out-Null
+}
+
 function Start-HtmlStudio([string]$NodePath, [int]$Port = 3210) {
   if ($Port -lt 1 -or $Port -gt 65535) { throw '端口必须在 1 到 65535 之间。' }
   $url = "http://127.0.0.1:$Port"
@@ -62,6 +71,10 @@ function Start-HtmlStudio([string]$NodePath, [int]$Port = 3210) {
   if ($state) {
     $existing = Get-StudioServerProcess $Port
     $outdated = (Get-StudioSourceWriteTime) -gt $existing.CreationDate.ToUniversalTime()
+    if ($outdated) {
+      # Keep running tasks on their current server; opening the page never requires a restart.
+      try { Assert-StudioIdle $url } catch { $outdated = $false }
+    }
   }
   if (-not $state -or $outdated) {
     if (-not $NodePath -and $existing) { $NodePath = $existing.ExecutablePath }
@@ -79,7 +92,11 @@ function Start-HtmlStudio([string]$NodePath, [int]$Port = 3210) {
     }
     if (-not $NodePath -or -not (Test-Path -LiteralPath $NodePath -PathType Leaf)) { throw '找不到 Node.js，请先安装 Node.js 22 或更高版本，再重新启动。' }
     if ($outdated) {
-      Assert-StudioIdle $url
+      try { Assert-StudioIdle $url } catch {
+        Start-Process -FilePath $url -ErrorAction Stop
+        Start-StudioTray -Port $Port
+        return
+      }
       $current = Get-StudioServerProcess $Port
       if ($current.ProcessId -ne $existing.ProcessId) { throw '运行中的程序已发生变化，请重新启动。' }
       $oldProcess = Get-Process -Id $existing.ProcessId -ErrorAction Stop
@@ -106,6 +123,7 @@ function Start-HtmlStudio([string]$NodePath, [int]$Port = 3210) {
     }
   }
   Start-Process -FilePath $url -ErrorAction Stop
+  Start-StudioTray -Port $Port
 }
 
 if ($MyInvocation.InvocationName -ne '.') {
