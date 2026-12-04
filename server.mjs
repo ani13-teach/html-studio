@@ -9,6 +9,7 @@ import { PRESETS, findPreset } from './lib/presets.mjs';
 import { resultFilename, nextGenerationNumber } from './lib/filenames.mjs';
 import { DEFAULT_NETWORK, normalizeNetwork, createProviderFetch, systemProxyStatus } from './lib/network.mjs';
 import { validateProvider, listModels, generate, cleanHTML, safeError } from './lib/providers.mjs';
+import { createAuditLogStore, auditRunCSV } from './lib/cache-audit-log.mjs';
 import { auditRequest, auditPrefix, auditFollowup, summarizeSamples, validateAudit } from './lib/cache-audit.mjs';
 import { GEM_IT_QUESTION, IT_STRICT_INSTRUCTIONS, IT_ANALYSIS_INSTRUCTIONS, COIN_JA_QUESTION, COIN_RU_QUESTION, STRICT_INSTRUCTIONS, ANALYSIS_INSTRUCTIONS, JA_STRICT_INSTRUCTIONS, JA_ANALYSIS_INSTRUCTIONS, RU_STRICT_INSTRUCTIONS, RU_ANALYSIS_INSTRUCTIONS, gradeAnswer, validateCheck } from './lib/degradation.mjs';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -41,7 +42,7 @@ function redactUsage(value, key) {
   if (!key) return value;
   if (typeof value === 'string') return value.split(key).join('[密钥]');
   if (Array.isArray(value)) return value.map(item => redactUsage(item, key));
-  if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([name, item]) => [name.split(key).join('[密钥]'), redactUsage(item, key)]));
+  if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([name, item]) => [name.split(key).join('[密钥]'), /^(authorization|proxy-authorization|x-api-key|api[_-]?key|access[_-]?token|refresh[_-]?token|encryptedKey|password|secret)$/i.test(name) ? '[密钥]' : redactUsage(item, key)]));
   return value;
 }
 function runPS(script, timeout = 180000) {
@@ -62,10 +63,11 @@ export async function createApp(options = {}) {
   const serviceController = new AbortController(), activeControllers = new Set();
   const fetchProvider = createProviderFetch(() => config.network, options.readSystemProxy);
   const providerFetch = (url, init = {}) => fetchProvider(url, { ...init, signal: init.signal ? AbortSignal.any([init.signal, serviceController.signal]) : serviceController.signal });
-  let stopping = false, shutdownTask;
+  let stopping = false, shutdownTask, auditFinished = Promise.resolve();
   let history = await jsonFile(historyFile, []);
   const token = randomBytes(32).toString('hex');
   let pending = Promise.resolve(), busy = false, browseBusy = false, auditBusy = false, degradationBusy = false;
+  const auditLogs = await createAuditLogStore(path.join(dataDir, 'cache-audits'));
   const degradationRecordsFile = path.join(dataDir, 'degradation-records.json');
   const storedDegradationRecords = await jsonFile(degradationRecordsFile, []);
   const normalizedDegradationRecords = storedDegradationRecords.map(normalizeDegradationRecord);
@@ -316,19 +318,38 @@ export async function createApp(options = {}) {
         } finally { activeControllers.delete(controller); res.off('close', close); degradationBusy = false; if (!res.writableEnded) res.end(); }
         return;
       }
+      if (req.method === 'GET' && url.pathname === '/api/cache-audit/runs') {
+        const id = url.searchParams.get('id');
+        if (!id) return send(res, 200, { runs: await auditLogs.list() });
+        const run = await auditLogs.get(id), format = url.searchParams.get('format');
+        if (format && !['csv', 'json'].includes(format)) throw new Error('请选择 CSV 或 JSON 格式。');
+        if (!format) return send(res, 200, { run });
+        res.writeHead(200, { 'Content-Type': format === 'csv' ? 'text/csv; charset=utf-8' : 'application/json; charset=utf-8',
+          'Content-Disposition': 'attachment; filename="cache-audit-' + run.id + '.' + format + '"' });
+        return res.end(format === 'csv' ? auditRunCSV(run) : JSON.stringify(run, null, 2));
+      }
       if (req.method === 'POST' && url.pathname === '/api/cache-audit') {
         if (busy || auditBusy || degradationBusy) return send(res, 409, { error: '已有任务正在运行，请等待完成或先停止。' });
         const input = validateAudit(await body(req));
         const providers = input.providerIds.map(id => ({ ...provider(id), reasoningLevel: config.reasoningLevel }));
         if (busy || auditBusy || degradationBusy) return send(res, 409, { error: '已有任务正在运行，请等待完成或先停止。' });
         auditBusy = true;
+        let finishAudit; auditFinished = new Promise(resolve => { finishAudit = resolve; });
         const controller = new AbortController(); activeControllers.add(controller);
         const close = () => controller.abort(); res.on('close', close);
-        const event = value => { if (!res.destroyed) res.write(JSON.stringify(value) + '\n'); };
+        let logRun, logFailure = null, completed = false;
+        const event = async value => {
+          if (logFailure) throw logFailure;
+          let saved;
+          try { saved = await auditLogs.append(logRun.id, value); }
+          catch (e) { logFailure = e; controller.abort(); throw e; }
+          if (!res.destroyed) res.write(JSON.stringify(saved) + '\n');
+        };
         try {
+          logRun = await auditLogs.create(input, providers, config.reasoningLevel);
           res.writeHead(200, { 'Content-Type': 'application/x-ndjson; charset=utf-8', 'X-Accel-Buffering': 'no' });
-          event({ type: 'start', providers: providers.map(p => ({ id: p.id, name: p.name, model: p.model })), rounds: input.rounds });
-          await Promise.all(providers.map(async p => {
+          await event({ type: 'start', providers: providers.map(p => ({ id: p.id, name: p.name, model: p.model })), rounds: input.rounds });
+          await Promise.allSettled(providers.map(async p => {
             if (controller.signal.aborted) return;
             const prefix = auditPrefix(randomUUID(), input), samples = [], conversation = [];
             let key = '';
@@ -337,7 +358,7 @@ export async function createApp(options = {}) {
               for (let round = 1; round <= input.rounds; round++) {
                 controller.signal.throwIfAborted();
                 conversation.push({ role: 'user', content: round === 1 ? prefix : auditFollowup(round, input.appendLength) });
-                event({ type: 'round_start', providerId: p.id, round });
+                await event({ type: 'round_start', providerId: p.id, round });
                 const started = Date.now();
                 let sample;
                 try {
@@ -352,18 +373,28 @@ export async function createApp(options = {}) {
                   sample = { round, elapsedMs: Date.now() - started, error: safeError(e, key) };
                 }
                 samples.push(sample);
-                event({ type: 'sample', providerId: p.id, sample, summary: summarizeSamples(samples) });
+                await event({ type: 'sample', providerId: p.id, sample, summary: summarizeSamples(samples) });
                 if (sample.error || sample.continuationError) break;
                 if (round < input.rounds && input.intervalMs) await delay(input.intervalMs, undefined, { signal: controller.signal });
               }
-              event({ type: 'provider_done', providerId: p.id, summary: summarizeSamples(samples) });
+              await event({ type: 'provider_done', providerId: p.id, summary: summarizeSamples(samples) });
             } catch (e) {
               if (controller.signal.aborted) return;
-              event({ type: 'provider_error', providerId: p.id, error: safeError(e, key) });
+              await event({ type: 'provider_error', providerId: p.id, error: safeError(e, key) });
             }
           }));
-          if (!controller.signal.aborted) event({ type: 'done' });
-        } finally { activeControllers.delete(controller); res.off('close', close); auditBusy = false; if (!res.writableEnded) res.end(); }
+          if (logFailure) throw logFailure;
+          if (!controller.signal.aborted) { await event({ type: 'done' }); completed = true; }
+        } catch (e) {
+          if (!res.headersSent) throw e;
+          if (!res.destroyed) res.write(JSON.stringify({ type: 'log_error', error: safeError(e), at: toBeijingISO(), runId: logRun?.id }) + '\n');
+        } finally {
+          try {
+            if (logRun && !completed && !logFailure) await event({ type: 'stopped' });
+          } finally {
+            activeControllers.delete(controller); res.off('close', close); auditBusy = false; finishAudit(); if (!res.writableEnded) res.end();
+          }
+        }
         return;
       }
       if (req.method === 'POST' && url.pathname === '/api/generate') {
@@ -469,7 +500,7 @@ export async function createApp(options = {}) {
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Content-Security-Policy': "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none'; frame-src 'none'; worker-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'" });
         res.end(preview.code); return;
       }
-      const files = { '/': ['index.html', 'text/html'], '/app.js': ['app.js', 'text/javascript'], '/model-picker.js': ['model-picker.js', 'text/javascript'], '/model-picker.css': ['model-picker.css', 'text/css'], '/cache-audit.js': ['cache-audit.js', 'text/javascript'], '/degradation.js': ['degradation.js', 'text/javascript'], '/beijing-time.js': ['beijing-time.js', 'text/javascript'], '/degradation.css': ['degradation.css', 'text/css'], '/cache-audit.css': ['cache-audit.css', 'text/css'], '/styles.css': ['styles.css', 'text/css'], '/icon.svg': ['icon.svg', 'image/svg+xml'] };
+      const files = { '/': ['index.html', 'text/html'], '/app.js': ['app.js', 'text/javascript'], '/model-picker.js': ['model-picker.js', 'text/javascript'], '/model-picker.css': ['model-picker.css', 'text/css'], '/cache-audit-analysis.js': ['cache-audit-analysis.js', 'text/javascript'], '/cache-audit.js': ['cache-audit.js', 'text/javascript'], '/degradation.js': ['degradation.js', 'text/javascript'], '/beijing-time.js': ['beijing-time.js', 'text/javascript'], '/degradation.css': ['degradation.css', 'text/css'], '/cache-audit.css': ['cache-audit.css', 'text/css'], '/styles.css': ['styles.css', 'text/css'], '/icon.svg': ['icon.svg', 'image/svg+xml'] };
       if (req.method === 'GET' && files[url.pathname]) {
         const [file, mime] = files[url.pathname];
         res.writeHead(200, { 'Content-Type': mime + '; charset=utf-8' });
@@ -485,6 +516,7 @@ export async function createApp(options = {}) {
     for (const controller of activeControllers) controller.abort();
     shutdownTask = (async () => {
       await degradationRunner.stop();
+      await auditFinished;
       await pending;
       await new Promise(resolve => { server.close(resolve); server.closeAllConnections(); });
     })();
@@ -492,7 +524,12 @@ export async function createApp(options = {}) {
   }
   server.on('close', () => { void degradationRunner.stop(); });
   server.requestTimeout = 0;
-  return { server, token, shutdown, async listen(port = 0) { await new Promise((resolve, reject) => { server.once('error', reject); server.listen(port, '127.0.0.1', resolve); }); return 'http://127.0.0.1:' + server.address().port; } };
+  return { server, token, shutdown, async listen(port = 0) {
+    await new Promise((resolve, reject) => { server.once('error', reject); server.listen(port, '127.0.0.1', resolve); });
+    try { await auditLogs.recover(); }
+    catch (e) { await new Promise(resolve => server.close(resolve)); throw e; }
+    return 'http://127.0.0.1:' + server.address().port;
+  } };
 }
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const app = await createApp();

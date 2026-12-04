@@ -11,6 +11,7 @@
   <link rel="stylesheet" href="/degradation.css">
   <script src="/model-picker.js" defer></script>
   <script src="/app.js" defer></script>
+  <script src="/cache-audit-analysis.js" defer></script>
   <script src="/cache-audit.js" defer></script>
   <script src="/degradation.js" type="module"></script>
 </head>
@@ -82,9 +83,12 @@
         </form>
         <section class="audit-results" aria-label="缓存审计结果">
           <div class="audit-result-heading"><h2>供应商对比</h2><span id="audit-progress" role="status">尚未开始</span></div>
+          <div class="audit-log-toolbar"><div class="audit-history-field"><label for="audit-history">审计批次</label><select id="audit-history"><option value="">暂无历史批次</option></select></div><div class="audit-export-actions"><button id="audit-export-csv" class="button secondary" type="button" disabled>导出 CSV</button><button id="audit-export-json" class="text-button" type="button" disabled>导出 JSON</button></div><p id="audit-log-status" class="field-meta" role="status">正在读取本机日志…</p></div>
           <div id="audit-empty" class="audit-empty"><span class="step">CACHE / TOKENS</span><h2>等待审计</h2><p>选择供应商后开始。每轮保留前面的提问和真实回复，再追加新内容。</p></div>
-          <div id="audit-summary-wrap" class="audit-table-wrap" tabindex="0" role="region" aria-label="供应商缓存用量汇总" hidden><table class="audit-table audit-summary"><thead><tr><th scope="col">供应商 / 模型</th><th scope="col">有效样本</th><th scope="col">整体命中率</th><th scope="col">后续轮次命中率</th><th scope="col">状态</th></tr></thead><tbody id="audit-summary-body"></tbody></table></div>
+          <div id="audit-summary-wrap" class="audit-table-wrap" tabindex="0" role="region" aria-label="供应商缓存用量汇总" hidden><table class="audit-table audit-summary"><thead><tr><th scope="col">供应商 / 模型</th><th scope="col">整体命中率</th><th scope="col">缓存表现（后续）</th><th scope="col">数据完整度</th><th scope="col">Token 检查</th><th scope="col">执行状态</th></tr></thead><tbody id="audit-summary-body"></tbody></table></div>
+          <aside id="audit-anomalies" class="audit-anomalies" hidden aria-labelledby="audit-anomaly-heading"><strong id="audit-anomaly-heading" role="status"></strong><p>请求内容仍在增长，供应商返回的输入 Token 计数出现突变。请核对原始用量，并向供应商核查对应轮次的上游用量、模型和路由记录。</p><details><summary>查看变化和判定规则</summary><ul id="audit-anomaly-list"></ul><p id="audit-anomaly-rules"></p></details></aside>
           <p id="audit-formula" class="field-meta audit-formula" hidden>命中率 = 缓存读取 Token 合计 ÷ 同批有效样本的输入 Token 合计；后续轮次统计排除首轮。</p>
+          <details id="audit-log-panel" class="audit-log-panel" open><summary>审计日志 <span id="audit-log-count">0 条</span></summary><p id="audit-log-meta" class="field-meta"></p><div id="audit-log-events" class="audit-log-events" role="region" aria-label="按时间排列的审计日志" tabindex="0"><p class="field-meta">开始审计后，这里显示每轮状态、用量和错误。</p></div></details>
           <div id="audit-details" class="audit-details"></div>
         </section>
       </div>
@@ -103,7 +107,7 @@
           <div id="degradation-custom-fields" hidden><label for="degradation-question">题目内容</label><textarea id="degradation-question" maxlength="30000" placeholder="填写要重复检测的问题"></textarea><label for="degradation-expected">参考答案（整数）</label><input id="degradation-expected" type="number" min="0" max="999999999" value="23"></div>
           <label for="degradation-mode">判分方式</label>
           <select id="degradation-mode"><option value="analysis">解析模式：比较中／日文最终答案的数字</option><option value="strict">严格模式：只能回复一个整数</option></select>
-          <div class="degradation-fields"><div><label for="degradation-start">开始时间（北京时间）</label><input id="degradation-start" type="datetime-local" required></div><div><label for="degradation-interval">检测间隔（分钟）</label><input id="degradation-interval" type="number" min="0.017" max="1440" step="any" value="1" required></div><div><label for="degradation-rounds">检测次数</label><input id="degradation-rounds" type="number" min="1" max="1000" value="10" required></div><div><label for="degradation-tokens">每次输出上限（Token）</label><input id="degradation-tokens" type="number" min="16" max="8192" value="512" required></div></div>
+          <div class="degradation-fields"><div><label for="degradation-start">开始时间（北京时间）</label><input id="degradation-start" type="datetime-local" required></div><div><label for="degradation-interval">检测间隔（分钟）</label><input id="degradation-interval" type="number" min="0.017" max="1440" step="any" value="1" required></div><div><label for="degradation-rounds">检测次数</label><input id="degradation-rounds" type="number" min="1" max="1000" value="10" required></div><div><label for="degradation-tokens">每次输出上限（Token）</label><input id="degradation-tokens" type="number" min="16" max="64000" value="64000" required></div></div>
           <p id="degradation-run-hint" class="field-meta">关闭网页后停止检测。可在设置中开启后台运行。每轮使用新对话。</p>
           <div class="generate-actions"><button id="degradation-start-button" class="button primary generate" type="submit">启动计划</button><button id="degradation-stop" class="button stop" type="button" hidden>停止</button></div>
           <p id="degradation-status" class="field-meta" role="status">准备就绪</p>

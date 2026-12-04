@@ -48,10 +48,10 @@ try {
       if (mode === 'audit-slow') { res.writeHead(200, { 'Content-Type': 'application/json' }); res.write('{'); return; }
       if (mode === 'audit-error' && payload.model === 'studio-model') { res.writeHead(503); return res.end('{}'); }
       const round = payload.messages.filter(message => message.role === 'user').length;
-      const tokens = 10000 + (round - 1) * 1000;
+      const tokens = mode === 'audit-diagnostics' ? (payload.model === 'studio-model' ? [9656, 5869, 6280] : [6373, 7449, 17388])[round - 1] : 10000 + (round - 1) * 1000;
       await sleep(150);
       res.setHeader('Content-Type', 'application/json');
-      return res.end(JSON.stringify({ usage: mode === 'audit-missing' ? { prompt_tokens: tokens } : { prompt_tokens: tokens, prompt_tokens_details: { cached_tokens: round === 1 ? 0 : tokens - 2000 }, completion_tokens: 2 }, choices: [{ message: { role: 'assistant', content: payload.model + ' reply ' + round }, finish_reason: 'stop' }] }));
+      return res.end(JSON.stringify({ usage: mode === 'audit-missing' || mode === 'audit-diagnostics' && round === 1 ? { prompt_tokens: tokens } : { prompt_tokens: tokens, prompt_tokens_details: { cached_tokens: mode === 'audit-diagnostics' && payload.model === 'another-model' ? 0 : round === 1 ? 0 : tokens - 2000 }, completion_tokens: 2 }, choices: [{ message: { role: 'assistant', content: payload.model + ' reply ' + round }, finish_reason: 'stop' }] }));
     }
     if (mode === 'error' || (mode === 'batch-partial' && payload.model === 'studio-model')) { res.writeHead(503); return res.end('{}'); }
     res.writeHead(200, { 'Content-Type': 'text/event-stream' });
@@ -538,23 +538,85 @@ try {
   assert.ok(rates.includes((19000 / 23000 * 100).toFixed(1) + '%'));
   assert.equal((await fetch(url + '/api/state').then(r => r.json())).history.length, 0);
   assert.equal(await evaluate('document.getElementById("audit-details").querySelectorAll("tbody tr").length'), 3);
+  const firstAuditRun = await evaluate('auditUI.runId');
+  assert.equal(await evaluate('auditUI.events.filter(e => e.type === "sample").length'), 3);
+  assert.equal(await evaluate('document.getElementById("audit-log-events").textContent.includes("缓存读取")'), true);
   await click('audit-clear-tags'); await click('audit-select-all');
   await evaluate('document.getElementById("audit-form").requestSubmit()');
   await until(() => evaluate('!auditUI.busy && auditUI.tasks.length === 2'), '多供应商审计未完成');
   assert.equal(auditOverlappedProvider, false);
   assert.equal(await evaluate('auditUI.tasks.every(t => t.samples.map(s => s.messageCount).join() === "1,3,5")'), true);
+  const secondAuditRun = await evaluate('auditUI.runId');
+  assert.equal(await evaluate('document.getElementById("audit-history").options.length'), 2);
+  await fill('audit-history', firstAuditRun, 'change');
+  await until(() => evaluate('auditUI.runId === ' + JSON.stringify(firstAuditRun) + ' && auditUI.tasks.length === 1'), '历史批次未恢复');
+  assert.equal(await evaluate('document.getElementById("audit-rounds").value'), '3');
+  await fill('audit-history', secondAuditRun, 'change');
+  await until(() => evaluate('auditUI.runId === ' + JSON.stringify(secondAuditRun) + ' && auditUI.tasks.length === 2'), '最新批次未恢复');
+  const auditDownloads = path.join(temp, 'audit-downloads'); await fs.mkdir(auditDownloads);
+  await cdp.call('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: auditDownloads });
+  for (const format of ['csv', 'json']) {
+    await click('audit-export-' + format);
+    const file = path.join(auditDownloads, '缓存审计-' + secondAuditRun + '.' + format);
+    await until(async () => { try { return (await fs.stat(file)).size > 0; } catch { return false; } }, '导出未生成文件：' + format);
+    const raw = await fs.readFile(file, 'utf8');
+    assert.equal(raw.includes('browser-test-key'), false);
+    if (format === 'json') { const saved = JSON.parse(raw); assert.equal(saved.id, secondAuditRun); assert.equal(saved.tasks.length, 2); assert.equal(saved.status, 'done'); }
+    else { assert.equal(raw.charCodeAt(0), 0xFEFF); assert.ok(raw.includes('缓存读取 Token')); }
+  }
   await screenshot('audit-results-desktop');
+  await evaluate('document.getElementById("audit-log-panel").scrollIntoView({block:"center"})'); await screenshot('audit-log-desktop');
+  await evaluate('scrollTo(0,0)');
   await size(900, 760); await screenshot('audit-results-narrow');
   assert.equal(await evaluate('document.documentElement.scrollWidth <= innerWidth'), true);
   await size(390, 844); await screenshot('audit-results-mobile');
   assert.equal(await evaluate('document.documentElement.scrollWidth <= innerWidth'), true);
   await evaluate('document.getElementById("audit-summary-wrap").scrollIntoView()'); await screenshot('audit-results-mobile-table');
+  await evaluate('document.querySelector(".audit-log-toolbar").scrollIntoView()'); await screenshot('audit-log-mobile-toolbar');
+  await evaluate('document.getElementById("audit-log-panel").scrollIntoView()'); await screenshot('audit-log-mobile');
+  assert.equal(await evaluate('document.documentElement.scrollWidth <= innerWidth'), true);
   await size(1440, 900); await evaluate('scrollTo(0,0)');
   mode = 'audit-missing'; await evaluate('document.getElementById("audit-form").requestSubmit()');
   await until(() => evaluate('!auditUI.busy && auditUI.tasks.length === 2 && auditUI.tasks.every(t => t.samples.length === 3)'), '缺失字段审计未完成');
   assert.equal(await evaluate('auditUI.tasks.every(t => t.summary.measured === 0)'), true);
   assert.match(await evaluate('document.getElementById("audit-details").textContent'), /未返回/);
   await screenshot('audit-missing-usage');
+  mode = 'audit-diagnostics'; await evaluate('document.getElementById("audit-form").requestSubmit()');
+  await until(() => evaluate('!auditUI.busy && auditUI.tasks.length === 2 && auditUI.tasks.every(t => t.samples.length === 3)'), '计数异常审计未完成');
+  const diagnosticRun = await evaluate('auditUI.runId');
+  assert.match(await evaluate('document.getElementById("audit-summary-body").textContent'), /已命中/);
+  assert.match(await evaluate('document.getElementById("audit-summary-body").textContent'), /未命中 · 0.0%/);
+  assert.match(await evaluate('document.getElementById("audit-summary-body").textContent'), /仅首轮缺字段/);
+  assert.match(await evaluate('document.getElementById("audit-summary-body").textContent'), /后续 2 \/ 2 轮有效/);
+  assert.equal(await evaluate('Array.from(document.querySelectorAll("#audit-summary-body tr"), row => row.lastElementChild.textContent).every(text => text === "已完成")'), true);
+  assert.equal(await evaluate('document.querySelectorAll(".audit-token-anomaly").length'), 2);
+  assert.equal(await evaluate('document.querySelectorAll(".audit-anomaly-note").length'), 2);
+  assert.equal(await evaluate('document.querySelectorAll("#audit-details tr[data-round]").length'), 6);
+  assert.match(await evaluate('document.getElementById("audit-anomaly-heading").textContent'), /2 家出现 2 次/);
+  assert.equal(await evaluate('document.querySelectorAll("#audit-log-events .warning").length'), 2);
+  await evaluate('renderAuditResults(); renderAuditLog()');
+  assert.equal(await evaluate('document.querySelectorAll(".audit-anomaly-note").length'), 2);
+  await screenshot('audit-diagnostics-desktop');
+  await evaluate('document.querySelector("#audit-anomalies details").open = true; document.getElementById("audit-anomalies").scrollIntoView({block:"center"})');
+  await screenshot('audit-diagnostics-guidance');
+  await evaluate('document.querySelector(".audit-anomaly-jump").click()');
+  assert.equal(await evaluate('document.activeElement.parentElement.classList.contains("audit-provider-detail")'), true);
+  await screenshot('audit-diagnostics-rounds');
+  await evaluate('document.querySelector(".audit-raw").open = true');
+  assert.match(await evaluate('document.querySelector(".audit-missing-fields").textContent'), /prompt_tokens_details.cached_tokens/);
+  await size(900, 760); await evaluate('document.getElementById("audit-anomalies").scrollIntoView({block:"center"})'); await screenshot('audit-diagnostics-narrow');
+  assert.equal(await evaluate('document.documentElement.scrollWidth <= innerWidth'), true);
+  await size(390, 844); await evaluate('document.getElementById("audit-anomalies").scrollIntoView({block:"center"})'); await screenshot('audit-diagnostics-mobile');
+  await evaluate('document.getElementById("audit-summary-wrap").scrollIntoView({block:"start"})'); await screenshot('audit-diagnostics-mobile-summary');
+  assert.equal(await evaluate('document.documentElement.scrollWidth <= innerWidth'), true);
+  await size(1440, 900); await evaluate('scrollTo(0,0)');
+  await fill('audit-history', firstAuditRun, 'change');
+  await until(() => evaluate('auditUI.runId === ' + JSON.stringify(firstAuditRun)), '普通历史批次未恢复');
+  assert.equal(await evaluate('document.getElementById("audit-anomalies").hidden'), true);
+  await fill('audit-history', diagnosticRun, 'change');
+  await until(() => evaluate('auditUI.runId === ' + JSON.stringify(diagnosticRun)), '异常历史批次未恢复');
+  assert.equal(await evaluate('document.querySelectorAll(".audit-token-anomaly").length'), 2);
+  assert.equal(await evaluate('document.getElementById("audit-anomalies").hidden'), false);
   mode = 'audit-error'; await evaluate('document.getElementById("audit-form").requestSubmit()');
   await until(() => evaluate('!auditUI.busy && auditUI.tasks.some(t => t.status === "error")'), '部分失败审计未完成');
   assert.equal(await evaluate('auditUI.tasks.some(t => t.status === "done")'), true);
@@ -567,9 +629,14 @@ try {
   await until(() => evaluate('!auditUI.busy'), '停止审计失败');
   assert.match(await evaluate('document.getElementById("audit-status").textContent'), /已停止/);
   assert.equal(await evaluate('auditUI.tasks.every(t => t.status === "stopped")'), true);
+  const stoppedRun = await evaluate('auditUI.runId');
+  assert.equal(await evaluate('auditUI.events.at(-1).type'), 'stopped');
   await screenshot('audit-stopped');
   await call('Page.reload');
   await until(() => evaluate('typeof auditUI !== "undefined" && state.token && !document.getElementById("audit-view").hidden'), '缓存审计直接入口未恢复');
+  await until(() => evaluate('auditUI.runId === ' + JSON.stringify(stoppedRun) + ' && auditUI.tasks.every(t => t.status === "stopped")'), '刷新后审计日志未恢复');
+  assert.equal(await evaluate('document.getElementById("audit-history").options.length'), 6);
+  await screenshot('audit-history-restored');
   await click('audit-manage');
   assert.equal(await evaluate('document.getElementById("settings-dialog").open'), true);
   assert.equal(await evaluate('state.providers.length'), 2);

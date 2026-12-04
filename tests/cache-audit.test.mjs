@@ -229,6 +229,10 @@ test('独立审计 API：四协议、隔离、失败、取消与配置保留', {
     const response = await post('/api/cache-audit', input, { signal: controller.signal });
     assert.equal(response.status, 200); await response.body.getReader().read();
     assert.equal((await getState()).auditBusy, true);
+    const duplicate = await createApp({ dataDir: path.join(temp, 'data') });
+    await assert.rejects(duplicate.listen(Number(new URL(url).port)), { code: 'EADDRINUSE' });
+    const activeRuns = await fetch(url + '/api/cache-audit/runs').then(r => r.json());
+    assert.equal(activeRuns.runs[0].status, 'running', '重复启动服务不得把运行中的审计标记为中断');
     assert.equal((await post('/api/cache-audit', input)).status, 409);
     assert.equal((await post('/api/generate', { providerId: ids[0], prompt: 'test' })).status, 409);
     assert.equal((await post('/api/settings', { network: { mode: 'direct' } })).status, 400);
@@ -253,5 +257,52 @@ test('独立审计 API：四协议、隔离、失败、取消与配置保留', {
     controller.abort();
     for (let i = 0; i < 100 && (await getState()).auditBusy; i++) await new Promise(r => setTimeout(r, 20));
     assert.equal((await getState()).auditBusy, false);
+  });
+  await t.test('历史批次可读取和导出，保留失败、停止、缺失字段并隐藏密钥', async () => {
+    const list = await fetch(url + '/api/cache-audit/runs').then(r => r.json());
+    assert.ok(list.runs.length >= 8);
+    assert.ok(list.runs.some(run => run.status === 'stopped'));
+    assert.ok(list.runs.some(run => run.status === 'partial'));
+    assert.ok(list.runs.some(run => run.status === 'done'));
+    for (const summary of list.runs) {
+      const result = await fetch(url + '/api/cache-audit/runs?id=' + summary.id).then(r => r.json());
+      assert.equal(result.run.id, summary.id);
+      assert.equal(result.run.tasks.reduce((count, task) => count + task.samples.length, 0), summary.sampleCount);
+      assert.equal(JSON.stringify(result).includes('audit-secret-key'), false);
+      assert.equal(result.run.parameters.content, undefined);
+      const json = await fetch(url + '/api/cache-audit/runs?id=' + summary.id + '&format=json');
+      assert.match(json.headers.get('content-disposition'), /attachment/);
+      assert.deepEqual(await json.json(), result.run);
+      const csv = await fetch(url + '/api/cache-audit/runs?id=' + summary.id + '&format=csv');
+      assert.match(csv.headers.get('content-type'), /text\/csv/);
+      const bytes = Buffer.from(await csv.arrayBuffer());
+      assert.deepEqual([...bytes.subarray(0, 3)], [239, 187, 191]);
+      assert.ok(bytes.toString('utf8').includes('原始用量'));
+      assert.equal(bytes.toString('utf8').includes('audit-secret-key'), false);
+      const disk = await fs.readFile(path.join(temp, 'data', 'cache-audits', summary.id + '.json'), 'utf8');
+      assert.equal(disk.includes('audit-secret-key'), false);
+    }
+    assert.equal((await fetch(url + '/api/cache-audit/runs?id=..%2Fconfig')).status, 400);
+    assert.equal((await fetch(url + '/api/cache-audit/runs?id=' + list.runs[0].id + '&format=xlsx')).status, 400);
+    assert.equal((await fetch(url + '/api/cache-audit/runs', { headers: { Origin: 'https://outside.example' } })).status, 403);
+    const restarted = await createApp({ dataDir: path.join(temp, 'data') });
+    const restartURL = await restarted.listen();
+    try { assert.deepEqual(await fetch(restartURL + '/api/cache-audit/runs').then(r => r.json()), list); }
+    finally { await restarted.shutdown(); }
+  });
+  await t.test('退出服务等待审计结束状态落盘，不丢已保存日志', async () => {
+    const service = await createApp({ dataDir: path.join(temp, 'data') });
+    const serviceURL = await service.listen();
+    try {
+      mode = 'slow';
+      const response = await fetch(serviceURL + '/api/cache-audit', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Local-Token': service.token }, body: JSON.stringify({ ...input, providerIds: [ids[0]] }) });
+      const reader = response.body.getReader();
+      const first = await reader.read(), raw = new TextDecoder().decode(first.value);
+      const start = events(raw).find(event => event.type === 'start'); assert.ok(start?.runId);
+      await service.shutdown();
+      const saved = JSON.parse(await fs.readFile(path.join(temp, 'data', 'cache-audits', start.runId + '.json'), 'utf8'));
+      assert.equal(saved.status, 'stopped'); assert.equal(saved.events.at(-1).type, 'stopped');
+      await reader.cancel().catch(() => {});
+    } finally { mode = 'normal'; await service.shutdown(); }
   });
 });

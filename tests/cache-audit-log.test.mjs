@@ -1,0 +1,57 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { promises as fs } from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import { createAuditLogStore, auditRunCSV } from '../lib/cache-audit-log.mjs';
+
+const input = { rounds: 3, intervalMs: 0, maxTokens: 64, contentLength: 1000, appendLength: 128, content: 'private test body' };
+const providers = [{ id: 'provider-1', name: '=HYPERLINK("https://example.com")\n供应商', model: '@model', type: 'openai', encryptedKey: 'private-key', baseUrl: 'https://secret.example.com' }];
+test('审计日志逐轮落盘、重启恢复、CSV 转义和异常恢复', async t => {
+  const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'studio-audit-log-'));
+  t.after(() => fs.rm(temp, { recursive: true, force: true }));
+  let store = await createAuditLogStore(temp);
+  const run = await store.create(input, providers, 'high');
+  await store.append(run.id, { type: 'start', rounds: 3 });
+  await Promise.all([1, 2, 3].map(round => store.append(run.id, { type: 'round_start', providerId: 'provider-1', round })));
+  const sample = { round: 1, elapsedMs: 0, usage: { inputTokens: 1000, cachedTokens: 0, writeTokens: null, outputTokens: 1, hitRate: 0, status: 'reported', raw: { prompt_tokens: 1000 } } };
+  await store.append(run.id, { type: 'sample', providerId: 'provider-1', sample, summary: { measured: 1, completed: 1, hitRate: 0, followupHitRate: null } });
+  const stored = await store.get(run.id);
+  assert.equal(stored.events.length, 5); assert.equal(stored.tasks[0].samples[0].at, stored.events[4].at);
+  assert.ok(stored.events.every(event => event.at.endsWith('+08:00')));
+  const raw = await fs.readFile(path.join(temp, run.id + '.json'), 'utf8');
+  for (const secret of ['private test body', 'private-key', 'secret.example.com']) assert.equal(raw.includes(secret), false);
+  assert.equal(stored.parameters.customContentLength, input.content.length);
+  assert.equal((await store.list())[0].sampleCount, 1);
+  const csv = auditRunCSV(stored);
+  assert.ok(csv.startsWith('\uFEFF')); assert.ok(csv.includes('"\'=HYPERLINK(""https://example.com"")\n供应商"'));
+  assert.ok(csv.includes('"\'@model"')); assert.ok(csv.includes('"1000","0","","1","0","reported","0"'));
+  await assert.rejects(store.get('../config.json'), /编号无效/);
+  store = await createAuditLogStore(temp);
+  await store.recover();
+  const interrupted = await store.get(run.id);
+  assert.equal(interrupted.status, 'interrupted'); assert.equal(interrupted.tasks[0].status, 'interrupted');
+  assert.equal(interrupted.events.at(-1).type, 'interrupted'); assert.equal(interrupted.tasks[0].samples.length, 1);
+  store = await createAuditLogStore(temp);
+  await store.recover();
+  assert.equal((await store.get(run.id)).events.length, interrupted.events.length);
+  const stopped = await store.create(input, providers, 'low');
+  await store.append(stopped.id, { type: 'stopped' });
+  assert.equal((await store.get(stopped.id)).tasks[0].status, 'stopped');
+  const partial = await store.create(input, providers, 'max');
+  await store.append(partial.id, { type: 'provider_error', providerId: 'provider-1', error: 'HTTP 503' });
+  await store.append(partial.id, { type: 'done' });
+  assert.equal((await store.get(partial.id)).status, 'partial');
+});
+
+test('日志目录写入失败会报错，保留最后一次成功写入的数据', async t => {
+  const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'studio-audit-write-'));
+  t.after(() => fs.rm(temp, { recursive: true, force: true }));
+  const directory = path.join(temp, 'logs'), store = await createAuditLogStore(directory);
+  const run = await store.create(input, providers, 'high');
+  await fs.rename(directory, path.join(temp, 'backup'));
+  await fs.writeFile(directory, 'blocked');
+  await assert.rejects(store.append(run.id, { type: 'start' }), /写入失败/);
+  const saved = JSON.parse(await fs.readFile(path.join(temp, 'backup', run.id + '.json'), 'utf8'));
+  assert.equal(saved.events.length, 0);
+});

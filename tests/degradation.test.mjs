@@ -92,6 +92,14 @@ test('内置题目参考答案固定，检测输入范围受限', () => {
   ]) assert.throws(() => validateCheck(input));
 });
 
+test('降智检测输出上限最大值和页面默认值均为 64000', async () => {
+  const input = { providerIds: ['p'], mode: 'analysis', intervalMs: 1000, rounds: 1, questionId: COIN_QUESTION.id };
+  for (const maxTokens of [16, 8192, 64000]) assert.equal(validateCheck({ ...input, maxTokens }).maxTokens, maxTokens);
+  for (const maxTokens of [15, 64001, 64000.5]) assert.throws(() => validateCheck({ ...input, maxTokens }), /16–64000 Token/);
+  const html = await fs.readFile(new URL('../public/index.html', import.meta.url), 'utf8');
+  assert.match(html, /id="degradation-tokens"[^>]*max="64000"[^>]*value="64000"/);
+});
+
 test('降智检测接口不把参考答案发给模型，逐家判分并保护密钥', async t => {
   const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'html-degradation-'));
   let requests = [];
@@ -117,13 +125,14 @@ test('降智检测接口不把参考答案发给模型，逐家判分并保护�
     const saved = await post('/api/provider', { name: model, type: 'openai', baseUrl: 'http://127.0.0.1:' + mock.address().port, model, apiKey: 'secret-test-key' }).then(r => r.json());
     ids.push(saved.provider.id);
   }
-  const response = await post('/api/degradation-check', { providerIds: ids, mode: 'analysis', intervalMs: 1000, rounds: 1, maxTokens: 256, questionId: COIN_QUESTION.id, expected: 999 });
+  const response = await post('/api/degradation-check', { providerIds: ids, mode: 'analysis', intervalMs: 1000, rounds: 1, maxTokens: 64000, questionId: COIN_QUESTION.id, expected: 999 });
   assert.equal(response.status, 200);
   const events = (await response.text()).trim().split('\n').filter(Boolean).map(JSON.parse);
   const samples = events.filter(e => e.type === 'result').map(e => e.sample);
   assert.deepEqual(samples.map(x => x.grade.status).sort(), ['fail', 'pass']);
   assert.equal(samples.find(x => x.model === 'correct').grade.extracted, 23);
   assert.ok(requests.every(x => !JSON.stringify(x).includes('999')));
+  assert.ok(requests.every(x => x.max_tokens === 64000));
   assert.ok(requests.every(x => x.messages.some(m => m.content.includes(COIN_PROMPT))));
   for (const preset of [COIN_JA_QUESTION, COIN_RU_QUESTION]) for (const mode of ['analysis', 'strict']) {
     requests = [];
