@@ -1,0 +1,11 @@
+{
+  "$schema": "https://wails.io/schemas/config.v2.json",
+  "name": "HtmlStudioShell",
+  "outputfilename": "HtmlStudioShell",
+  "frontend:install": "",
+  "frontend:build": "",
+  "author": {
+    "name": "ani13-teach",
+    "email": "1217874343@qq.com"
+  }
+}

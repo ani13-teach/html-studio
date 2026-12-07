@@ -107,6 +107,11 @@ function rememberTask() {
   const task = activeTask();
   if (task) Object.assign(task, { code: state.code, record: state.record, dirty: state.dirty });
 }
+let batchRenderFrame = 0;
+function scheduleBatchResultsRender() {
+  if (batchRenderFrame) return;
+  batchRenderFrame = requestAnimationFrame(() => { batchRenderFrame = 0; renderBatchResults(); });
+}
 function resetTasks() { state.tasks = []; state.activeTaskId = ''; renderBatchResults(); }
 function renderBatchResults() {
   $('batch-results').hidden = !state.tasks.length;
@@ -718,7 +723,7 @@ $('save-button').addEventListener('click', safe(saveCopy));
 $('download-button').addEventListener('click', safe(download));
 $('refresh-preview').addEventListener('click', safe(async () => { await preview(); setTab('preview'); toast('预览已更新'); }));
 $('preview-size').addEventListener('change', () => { $('preview-frame').className = $('preview-size').value === 'fit' ? '' : 'size-' + $('preview-size').value; });
-$('code-editor').addEventListener('input', () => { state.code = $('code-editor').value; state.dirty = true; rememberTask(); syncCode(); renderBatchResults(); });
+$('code-editor').addEventListener('input', () => { state.code = $('code-editor').value; state.dirty = true; rememberTask(); syncCode(); scheduleBatchResultsRender(); });
 $('code-editor').addEventListener('keydown', e => {
   if (e.key === 'Tab' && !state.busy) { e.preventDefault(); const el = e.currentTarget; const start = el.selectionStart, end = el.selectionEnd; el.setRangeText('  ', start, end, 'end'); el.dispatchEvent(new Event('input')); }
 });
