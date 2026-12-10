@@ -63,8 +63,10 @@ export async function createApp(options = {}) {
   const serviceController = new AbortController(), activeControllers = new Set();
   const fetchProvider = createProviderFetch(() => config.network, options.readSystemProxy);
   const providerFetch = (url, init = {}) => fetchProvider(url, { ...init, signal: init.signal ? AbortSignal.any([init.signal, serviceController.signal]) : serviceController.signal });
-  let stopping = false, shutdownTask, auditFinished = Promise.resolve();
+  let stopping = false, shutdownTask, auditFinished = Promise.resolve(), generationFinished = Promise.resolve();
   let history = await jsonFile(historyFile, []);
+  const generationRunsFile = path.join(dataDir, 'generation-runs.json');
+  let generationRuns = (await jsonFile(generationRunsFile, [])).slice(0, 20);
   const token = randomBytes(32).toString('hex');
   let pending = Promise.resolve(), busy = false, browseBusy = false, auditBusy = false, degradationBusy = false;
   const auditLogs = await createAuditLogStore(path.join(dataDir, 'cache-audits'));
@@ -170,7 +172,8 @@ export async function createApp(options = {}) {
         res.once('finish', () => { setImmediate(() => { void shutdown(); }); });
         return send(res, 202, { ok: true });
       }
-      if (req.method === 'GET' && url.pathname === '/api/state') return send(res, 200, { appId: 'html-studio', processId: process.pid, capabilities: { batchGeneration: true, cacheAudit: true, degradationCheck: true, degradationBackground: true, serviceShutdown: true }, busy, auditBusy, degradationBusy, token, providers: config.providers.map(publicProvider), tags: config.tags, selectedProviderId: config.selectedProviderId, outputDir: config.outputDir, network: config.network, reasoningLevel: config.reasoningLevel, degradationRecordLimit: config.degradationRecordLimit, degradationBackgroundEnabled: config.degradationBackgroundEnabled, degradationPlan: degradationRunner.snapshot(), presets: PRESETS, history: history.map(publicRecord) });
+      if (req.method === 'GET' && url.pathname === '/api/state') return send(res, 200, { appId: 'html-studio', processId: process.pid, capabilities: { batchGeneration: true, generationProgress: true, cacheAudit: true, degradationCheck: true, degradationBackground: true, serviceShutdown: true }, busy, auditBusy, degradationBusy, token, providers: config.providers.map(publicProvider), tags: config.tags, selectedProviderId: config.selectedProviderId, outputDir: config.outputDir, network: config.network, reasoningLevel: config.reasoningLevel, degradationRecordLimit: config.degradationRecordLimit, degradationBackgroundEnabled: config.degradationBackgroundEnabled, degradationPlan: degradationRunner.snapshot(), presets: PRESETS, history: history.map(publicRecord) });
+      if (req.method === 'GET' && url.pathname === '/api/generation-runs') return send(res, 200, { runs: generationRuns });
       if (req.method === 'GET' && url.pathname === '/api/network') return send(res, 200, { network: config.network, system: await systemProxyStatus(options.readSystemProxy) });
       if (req.method === 'POST' && url.pathname === '/api/provider') {
         const input = await body(req);
@@ -407,19 +410,36 @@ export async function createApp(options = {}) {
         if (busy || auditBusy || degradationBusy) return send(res, 409, { error: '已有任务正在运行，请等待完成或先停止。' });
         if (typeof input.prompt !== 'string' || !input.prompt.trim() || input.prompt.length > 30000) throw new Error('请输入需求，最多 30000 个字符。');
         busy = true;
+        let finishGeneration; generationFinished = new Promise(resolve => { finishGeneration = resolve; });
         const controller = new AbortController(); activeControllers.add(controller);
         const close = () => controller.abort(); res.on('close', close);
         const event = value => { if (!res.destroyed) res.write(JSON.stringify(value) + '\n'); };
+        const run = { id: randomUUID(), startedAt: new Date().toISOString(), finishedAt: null, tasks: providers.map(p => ({ providerId: p.id, providerName: p.name, model: p.model, phase: 'connecting' })) };
+        generationRuns = [run, ...generationRuns].slice(0, 20);
+        let logWrite = null, logWarningSent = false;
+        const persistRun = () => {
+          if (logWrite) return logWrite;
+          logWrite = locked(() => atomic(generationRunsFile, structuredClone(generationRuns))).catch(() => {
+            if (!logWarningSent) { logWarningSent = true; event({ type: 'warning', error: '生成状态记录写入失败，请检查本机数据目录。' }); }
+          }).finally(() => { logWrite = null; });
+          return logWrite;
+        };
+        let logTimer;
         try {
           res.writeHead(200, { 'Content-Type': 'application/x-ndjson; charset=utf-8', 'X-Accel-Buffering': 'no' });
+          res.flushHeaders();
+          await persistRun(); logTimer = setInterval(() => { void persistRun(); }, 2000);
           const outcomes = await Promise.all(providers.map(async p => {
             const taskController = new AbortController();
+            const totalMs = options.generationLimits?.totalTimeoutMs ?? 15 * 60 * 1000;
+            const timer = setTimeout(() => taskController.abort(new Error('生成超过 ' + Math.round(totalMs / 60000) + ' 分钟，已停止等待。已收到的代码已保留。')), totalMs);
             const signal = AbortSignal.any([controller.signal, taskController.signal]);
-            const timer = setTimeout(() => taskController.abort(), 15 * 60 * 1000);
+            const task = run.tasks.find(task => task.providerId === p.id);
             const emit = value => event({ ...value, providerId: p.id });
+            const updateProgress = progress => { Object.assign(task, progress); emit({ type: 'progress', progress }); };
             let key = '', tooLarge = false;
             try {
-              key = await unseal(p.encryptedKey);
+              key = await unseal(p.encryptedKey, signal);
               signal.throwIfAborted();
               emit({ type: 'start', provider: p.name, model: p.model });
               let code = '', bytes = 0;
@@ -428,20 +448,27 @@ export async function createApp(options = {}) {
                 if (bytes > MAX_CODE) { tooLarge = true; taskController.abort(); throw new Error('生成内容超过 8 MB，已停止。'); }
                 code += chunk;
                 emit({ type: 'delta', text: chunk });
-              }, providerFetch);
+              }, providerFetch, { ...options.generationLimits, onProgress: updateProgress });
               signal.throwIfAborted();
               const html = cleanHTML(code);
               const record = await saveResult(html, input.prompt.trim(), p, null, preset, signal);
-              emit({ type: 'done', code: html, record });
+              Object.assign(task, { phase: 'done', finishedAt: new Date().toISOString(), elapsedMs: Date.now() - Date.parse(task.startedAt || run.startedAt) });
+              emit({ type: 'done', code: html, record, progress: { ...task } });
               return true;
             } catch (e) {
-              const error = tooLarge ? '生成内容超过 8 MB，已停止。' : signal.aborted ? '生成已停止或超时。已收到的代码仍保留在编辑区。' : safeError(e, key);
-              emit({ type: 'error', error });
+              const error = tooLarge ? '生成内容超过 8 MB，已停止。' : taskController.signal.aborted ? safeError(taskController.signal.reason, key) : signal.aborted ? '生成已停止。已收到的代码仍保留在编辑区。' : safeError(e, key);
+              Object.assign(task, { lastPhase: task.lastPhase || task.phase, phase: controller.signal.aborted ? 'stopped' : 'error', finishedAt: new Date().toISOString(), elapsedMs: Date.now() - Date.parse(task.startedAt || run.startedAt), error });
+              emit({ type: 'error', error, progress: { ...task } });
               return false;
             } finally { clearTimeout(timer); }
           }));
           if (batch) event({ type: 'batch_done', total: providers.length, succeeded: outcomes.filter(Boolean).length, failed: outcomes.filter(ok => !ok).length });
-        } finally { activeControllers.delete(controller); res.off('close', close); busy = false; if (!res.writableEnded) res.end(); }
+        } finally {
+          clearInterval(logTimer); run.finishedAt = new Date().toISOString();
+          activeControllers.delete(controller); res.off('close', close); busy = false;
+          if (logWrite) await logWrite; await persistRun();
+          if (!res.writableEnded) res.end(); finishGeneration();
+        }
         return;
       }
       if (req.method === 'POST' && url.pathname === '/api/history/delete') {
@@ -517,6 +544,7 @@ export async function createApp(options = {}) {
     shutdownTask = (async () => {
       await degradationRunner.stop();
       await auditFinished;
+      await generationFinished;
       await pending;
       await new Promise(resolve => { server.close(resolve); server.closeAllConnections(); });
     })();

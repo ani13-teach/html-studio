@@ -125,7 +125,10 @@ test('多供应商批量生成', { timeout: 120000 }, async t => {
     const reader = response.body.getReader();
     await until(async () => (await getState()).history.length === before + 1);
     controller.abort(); await reader.cancel().catch(() => {});
-    await until(() => active.size === 0);
+    await until(async () => active.size === 0 && !(await getState()).busy);
+    const run = (await fetch(url + '/api/generation-runs').then(r => r.json())).runs[0];
+    assert.equal(run.tasks.find(task => task.providerId === ids[0]).phase, 'done');
+    assert.equal(run.tasks.find(task => task.providerId === ids[1]).phase, 'stopped');
     const saved = (await getState()).history[0]; assert.equal(saved.providerId, ids[0]);
     assert.equal((await fetch(url + '/api/result?id=' + saved.id).then(r => r.json())).code, html('first-model'));
     mode = 'normal';

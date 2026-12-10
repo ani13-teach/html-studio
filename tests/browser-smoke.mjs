@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { createApp } from '../server.mjs';
 
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
-const shots = path.join(root, '.test-output'); await fs.mkdir(shots, { recursive: true });
+const shots = process.env.HTML_STUDIO_TEST_SHOTS || path.join(root, '.test-output'); await fs.mkdir(shots, { recursive: true });
 const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'html-studio-browser-'));
 let app, mock, chrome, cdp;
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -27,7 +27,7 @@ class CDP {
 }
 try {
   const html = `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><title>轨道动画</title><style>*{box-sizing:border-box}body{margin:0;min-height:100vh;background:#111e28;color:#eef2e8;font-family:Arial,"Microsoft YaHei",sans-serif;display:grid;place-items:center}.stage{width:100%;padding:30px;text-align:center}h1{font-size:26px;font-weight:500}p{font-size:13px;color:#93aaa5}canvas{max-width:100%;margin:10px auto}button{background:#d8874d;border:0;color:#11212b;border-radius:6px;padding:10px 25px;cursor:pointer}</style></head><body><div class="stage"><h1>交互式轨道动画</h1><p>行星沿轨道运行 · 点击按钮暂停</p><canvas width="650" height="300" id="canvas"></canvas><div><button id="toggle">暂停动画</button></div></div><script>const ctx=document.getElementById('canvas').getContext('2d');let tick=0,running=true;function draw(){ctx.clearRect(0,0,650,300);ctx.strokeStyle='#304751';for(let r=60;r<=220;r+=55){ctx.beginPath();ctx.ellipse(325,150,r,r*.48,0,0,Math.PI*2);ctx.stroke()}ctx.fillStyle='#e7b058';ctx.beginPath();ctx.arc(325,150,23,0,Math.PI*2);ctx.fill();['#bd7a5c','#70b5a1','#98b8d1','#d9a265'].forEach((c,i)=>{const r=60+i*55;ctx.fillStyle=c;ctx.beginPath();ctx.arc(325+Math.cos(tick/(1+i*.5)+i)*r,150+Math.sin(tick/(1+i*.5)+i)*r*.48,7+i*2,0,Math.PI*2);ctx.fill()});if(running)tick+=.012;requestAnimationFrame(draw)}draw();document.getElementById('toggle').onclick=()=>{running=!running;document.getElementById('toggle').textContent=running?'暂停动画':'继续动画'};window.animationReady=true;try{window.parent.document.body.dataset.compromised='yes'}catch(e){window.parentBlocked=true}fetch('/api/state').then(()=>window.networkBlocked=false).catch(()=>window.networkBlocked=true);</script></body></html>`;
-  let mode = 'normal', auditRequests = [], modelMode = 'normal', modelRequests = 0, releaseModels;
+  let mode = 'normal', auditRequests = [], modelMode = 'normal', modelRequests = 0, releaseModels, releaseThinking;
   const auditActive = new Set();
   let auditParallelPeak = 0, auditOverlappedProvider = false;
   mock = http.createServer(async (req, res) => {
@@ -55,6 +55,12 @@ try {
     }
     if (mode === 'error' || (mode === 'batch-partial' && payload.model === 'studio-model')) { res.writeHead(503); return res.end('{}'); }
     res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    if (mode === 'progress-thinking' && payload.model === 'studio-model') {
+      const thought = () => res.write('data: ' + JSON.stringify({ choices: [{ delta: { reasoning_content: 'private-thinking-content' } }] }) + '\n\n');
+      thought(); const timer = setInterval(thought, 100);
+      releaseThinking = () => { clearInterval(timer); res.end('data: ' + JSON.stringify({ choices: [{ delta: { content: html } }] }) + '\n\ndata: [DONE]\n\n'); };
+      res.once('close', () => clearInterval(timer)); return;
+    }
     if (mode === 'slow' || (mode === 'batch-partial-stop' && payload.model === 'another-model')) {
       res.write('data: ' + JSON.stringify({ choices: [{ delta: { content: '<!DOCTYPE html><html>' } }] }) + '\n\n');
       const timer = setInterval(() => res.write(': heartbeat\n\n'), 200); res.on('close', () => clearInterval(timer)); return;
@@ -643,6 +649,37 @@ try {
   await click('close-settings');
   await click('workspace-nav');
   assert.equal(await evaluate('document.getElementById("audit-view").hidden'), true);
+  await size(1440, 900); await evaluate('window.scrollTo(0,0)');
+  if (!await evaluate('state.batchMode')) await click('batch-mode');
+  await evaluate('state.batchProviderIds = state.providers.map(p => p.id); renderBatchProviders()');
+  mode = 'progress-thinking'; await click('generate-button');
+  await until(() => evaluate('state.tasks.find(t => t.model === "studio-model")?.progress?.phase === "thinking" && state.activeTaskId === state.tasks.find(t => t.model === "another-model")?.providerId'), '未自动展示先出字的供应商');
+  assert.equal(await evaluate('state.tasks.find(t => t.model === "studio-model").code'), '');
+  assert.match(await evaluate('Array.from(document.querySelectorAll(".batch-result")).find(el => el.textContent.includes("studio-model")).textContent'), /正在思考/);
+  await evaluate('document.querySelector(' + batchResult(firstProviderId) + ').click()'); await click('preview-tab');
+  await until(() => evaluate('state.tasks.find(t => t.model === "another-model").status === "done"'), '另一家未完成');
+  assert.equal(await evaluate('state.activeTaskId'), firstProviderId, '手动选择后不应自动抢走视图');
+  assert.equal(await evaluate('document.getElementById("generation-phase").textContent'), '正在思考');
+  assert.match(await evaluate('document.getElementById("generation-detail").textContent'), /首包.*距上次收包/);
+  assert.doesNotMatch(await evaluate('document.body.innerText'), /private-thinking-content/);
+  await screenshot('generation-thinking-desktop');
+  await size(900, 760); await screenshot('generation-thinking-narrow');
+  assert.equal(await evaluate('document.documentElement.scrollWidth <= innerWidth'), true);
+  await size(390, 844); await evaluate('document.getElementById("generation-detail").scrollIntoView({block:"center"})');
+  await screenshot('generation-thinking-mobile');
+  assert.equal(await evaluate('document.documentElement.scrollWidth <= innerWidth'), true);
+  releaseThinking();
+  await until(() => evaluate('!state.busy && state.tasks.every(t => t.status === "done")'), '思考结束后未保存');
+  assert.equal(await evaluate('state.activeTaskId'), firstProviderId);
+  assert.match(await evaluate('document.getElementById("generation-detail").textContent'), /首字/);
+  await size(1440, 900); await evaluate('window.scrollTo(0,0)');
+  await click('batch-mode'); await fill('provider-select', firstProviderId, 'change');
+  await click('generate-button');
+  await until(() => evaluate('state.generationProgress?.phase === "thinking"'), '单供应商未显示思考阶段');
+  assert.match(await evaluate('document.getElementById("status-text").textContent'), /正在思考/);
+  releaseThinking();
+  await until(() => evaluate('!state.busy && document.getElementById("document-status").textContent.startsWith("已保存")'), '单供应商思考结束未保存');
+  assert.match(await evaluate('document.getElementById("generation-detail").textContent'), /首字/);
   }
   assert.deepEqual(cdp.errors, []);
   if (process.argv.includes('--models-only')) console.log('模型列表验收通过：未保存配置获取、自动获取、缓存、搜索、空结果、鼠标选择、键盘选择、手动输入、失败重试、空列表、长列表、切换供应商、弹出位置与关闭。');

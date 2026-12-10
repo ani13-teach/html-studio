@@ -98,6 +98,8 @@ try {
   await until(() => evaluate('window.studioState.providers.length === 1'), '桌面配置保存失败');
   await click('close-settings'); await fill('prompt', '生成桌面预览测试'); await click('generate-button');
   await until(() => evaluate('Boolean(document.getElementById("preview-frame").src && !window.studioState.busy && document.getElementById("document-status").innerText.includes("已保存"))'), '桌面生成或预览失败');
+  assert.match(await evaluate('document.getElementById("generation-detail").textContent'), /首包.*首字/);
+  assert.equal(await evaluate('state.generationProgress.phase'), 'done');
   assert.equal(generated, 1);
   let preview;
   await until(async () => { const targets = await call('Target.getTargets'); preview = targets.targetInfos.find(t => t.type === 'iframe' && t.url.includes('/preview/')); return preview; }, '预览子页面未加载');

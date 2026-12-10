@@ -2,6 +2,8 @@
 const $ = id => document.getElementById(id);
 const types = { openai: 'OpenAI · Chat Completions', responses: 'OpenAI · Responses', anthropic: 'Anthropic · Claude', gemini: 'Google · Gemini' };
 const state = { token: '', providers: [], tags: [], singleTagIds: [], batchTagIds: [], tagSaving: false, selectedProviderId: '', outputDir: '', network: { mode: 'system', url: '' }, reasoningLevel: 'high', degradationRecordLimit: 500, degradationBackgroundEnabled: false, backgroundSaving: false, recordsSaving: false, savedNetworkSnapshot: '', networkRevision: 0, history: [], presets: [], presetId: '', code: '', record: null, dirty: false, busy: false, controller: null, settingsId: '', previewRevision: 0, started: 0, elapsed: 0, savedProviderSnapshot: '', batchMode: false, batchSupported: false, batchProviderIds: [], tasks: [], activeTaskId: '', batchPrompt: '', batchPresetId: '' };
+const phaseLabels = { connecting: '正在连接', waiting: '已收到响应，等待正文', thinking: '正在思考', generating: '生成中', saving: '正在保存', done: '已保存', error: '生成失败', stopped: '已停止' };
+state.generationProgress = null; state.batchSelectionManual = false;
 const historyUI = { managing: false, selected: new Set(), deleteIds: [], deleting: false };
 let toastTimer, progressTimer;
 function toast(message) { $('toast').textContent = message; $('toast').hidden = false; clearTimeout(toastTimer); toastTimer = setTimeout(() => $('toast').hidden = true, 3200); }
@@ -112,7 +114,33 @@ function scheduleBatchResultsRender() {
   if (batchRenderFrame) return;
   batchRenderFrame = requestAnimationFrame(() => { batchRenderFrame = 0; renderBatchResults(); });
 }
-function resetTasks() { state.tasks = []; state.activeTaskId = ''; renderBatchResults(); }
+function resetTasks() { state.tasks = []; state.activeTaskId = ''; state.generationProgress = null; state.batchSelectionManual = false; renderBatchResults(); renderGenerationDetail(); }
+function seconds(ms) { return (ms / 1000).toFixed(1) + ' 秒'; }
+function progressTiming(progress) {
+  const live = state.busy && !['done', 'error', 'stopped'].includes(progress.phase);
+  const extra = live ? Math.max(0, Date.now() - (progress.receivedAt || Date.now())) : 0;
+  return { elapsed: Math.floor(((progress.elapsedMs || 0) + extra) / 1000), idle: Math.floor(((progress.idleMs || 0) + extra) / 1000) };
+}
+function progressLabel(progress, code = '') {
+  if (!progress) return code ? '生成中 · ' + code.length.toLocaleString() + ' 字符' : '正在连接';
+  const timing = progressTiming(progress);
+  return (phaseLabels[progress.phase] || '等待输出') + ' · ' + timing.elapsed + ' 秒' + (code ? ' · ' + code.length.toLocaleString() + ' 字符' : '');
+}
+function renderGenerationDetail() {
+  const task = activeTask(), progress = task ? task.progress : state.generationProgress;
+  const detail = $('generation-detail'); detail.hidden = !progress;
+  if (!progress) { $('generation-phase').textContent = '正在连接供应商'; $('generation-activity').textContent = '等待供应商返回响应。'; return; }
+  const timing = progressTiming(progress), parts = [];
+  if (task) parts.push(task.name);
+  if (progress.headerMs != null) parts.push('响应 ' + seconds(progress.headerMs));
+  if (progress.firstByteMs != null) parts.push('首包 ' + seconds(progress.firstByteMs));
+  if (progress.firstTextMs != null) parts.push('首字 ' + seconds(progress.firstTextMs));
+  if (progress.lastByteAt) parts.push(state.busy && !['done', 'error', 'stopped'].includes(progress.phase) ? '距上次收包 ' + timing.idle + ' 秒' : '最后收包 ' + new Date(progress.lastByteAt).toLocaleTimeString('zh-CN', { hour12: false }));
+  parts.push('已收 ' + ((progress.receivedBytes || 0) / 1024).toFixed(1) + ' KB');
+  detail.textContent = parts.join(' · ');
+  $('generation-phase').textContent = phaseLabels[progress.phase] || '等待输出';
+  $('generation-activity').textContent = progress.phase === 'connecting' ? '等待供应商返回响应。' : progress.phase === 'thinking' ? '已收到思考数据，正文尚未开始。' : progress.phase === 'generating' ? '可切换到代码查看实时输出。' : progress.phase === 'saving' ? '正在保存 HTML。' : '等待正文 · 已持续 ' + timing.idle + ' 秒未收到新数据。';
+}
 function renderBatchResults() {
   $('batch-results').hidden = !state.tasks.length;
   const list = $('batch-result-list');
@@ -132,10 +160,12 @@ function renderBatchResults() {
   state.tasks.forEach((task, i) => {
     const button = list.children[i]; button.setAttribute('aria-pressed', String(task.providerId === state.activeTaskId)); button.dataset.status = task.status;
     button.querySelector('strong').textContent = task.name; button.querySelector('small').textContent = task.model;
-    button.querySelector('.batch-result-status').textContent = task.status === 'done' ? (task.dirty ? '有未保存的修改' : '已保存') : task.status === 'error' ? '生成失败' : task.status === 'stopped' ? '已停止 · ' + task.code.length.toLocaleString() + ' 字符' : task.code ? '生成中 · ' + task.code.length.toLocaleString() + ' 字符' : '等待输出';
+    button.querySelector('.batch-result-status').textContent = task.status === 'done' ? (task.dirty ? '有未保存的修改' : '已保存') : task.status === 'error' ? '生成失败' : task.status === 'stopped' ? '已停止 · ' + task.code.length.toLocaleString() + ' 字符' : progressLabel(task.progress, task.code);
+    button.title = task.error || button.querySelector('.batch-result-status').textContent;
   });
   const task = activeTask();
   $('batch-task-error').hidden = !task?.error; $('batch-task-error').textContent = task?.error || '';
+  renderGenerationDetail();
 }
 function syncTaskView() {
   const task = activeTask();
@@ -147,12 +177,13 @@ function syncTaskView() {
   empty.querySelector('p').textContent = terminal ? '切换到其他供应商查看结果，或重新生成。' : '在左侧输入需求，选择模型后开始生成。';
   empty.querySelector('.empty-flow').hidden = Boolean(terminal);
 }
-async function selectTask(id) {
+async function selectTask(id, manual = true) {
+  if (manual) state.batchSelectionManual = true;
   if (id === state.activeTaskId) return;
   if (!state.tasks.some(task => task.providerId === id)) return;
   rememberTask(); state.activeTaskId = id;
   const task = activeTask(); invalidatePreview(); state.record = task.record; setCode(task.code, task.dirty); renderBatchResults(); syncTaskView();
-  if (task.status === 'done' && task.code) { await preview(); setTab('preview'); }
+  if (task.status === 'done' && task.code) { await preview(); if (state.activeTaskId === id) setTab('preview'); }
   else setTab('code');
 }
 function status(text, kind = '') {
@@ -253,7 +284,7 @@ async function startGeneration() {
   status('正在连接供应商…', 'running');
   progressTimer = setInterval(() => {
     state.elapsed = Math.floor((Date.now() - state.started) / 1000);
-    status((state.code ? '已生成 ' + state.code.length.toLocaleString() + ' 字符' : '等待模型输出') + ' · ' + state.elapsed + ' 秒', 'running');
+    status(progressLabel(state.generationProgress, state.code), 'running'); renderGenerationDetail();
   }, 500);
   let completed = false;
   try {
@@ -263,6 +294,11 @@ async function startGeneration() {
     function onEvent(line) {
       if (!line.trim()) return;
       const event = JSON.parse(line);
+      if (event.progress) {
+        state.generationProgress = { ...event.progress, receivedAt: Date.now() }; renderGenerationDetail();
+        if (event.type === 'progress') status(progressLabel(state.generationProgress, state.code), 'running');
+      }
+      if (event.type === 'warning') error(event.error);
       if (event.type === 'delta') {
         state.code += event.text; state.dirty = true;
         const editor = $('code-editor'); const atBottom = editor.scrollTop + editor.clientHeight >= editor.scrollHeight - 60;
@@ -283,11 +319,12 @@ async function startGeneration() {
     status('生成完成，已自动保存 · ' + Math.floor((Date.now() - state.started) / 1000) + ' 秒');
     await preview(); setTab('preview'); toast('作品已保存到本地');
   } catch (e) {
+    if (state.generationProgress) state.generationProgress = { ...state.generationProgress, phase: e.name === 'AbortError' ? 'stopped' : 'error', elapsedMs: Date.now() - state.started };
     if (e.name === 'AbortError') { status('已停止，收到的代码已保留'); }
     else { status(completed ? '作品已保存，预览未完成' : '生成未完成，可重试', 'failed'); error(e.message); }
     if (state.code && !completed) setTab('code');
   } finally {
-    clearInterval(progressTimer); state.controller = null; setBusy(false);
+    clearInterval(progressTimer); state.controller = null; setBusy(false); renderGenerationDetail();
     if (!state.code) $('empty-state').hidden = false;
   }
 }
@@ -297,13 +334,14 @@ async function startBatchGeneration() {
   if (!providers.length) throw new Error('请至少勾选一家供应商。');
   state.batchPrompt = $('prompt').value.trim(); state.batchPresetId = state.presetId;
   state.tasks = providers.map(p => ({ providerId: p.id, name: p.name, model: p.model, code: '', record: null, dirty: false, status: 'running', error: '' }));
-  state.activeTaskId = providers[0].id;
+  state.activeTaskId = providers[0].id; state.batchSelectionManual = false; state.generationProgress = null;
   invalidatePreview(); state.record = null; setCode('', false); setBusy(true); renderBatchResults();
   state.controller = new AbortController(); state.started = Date.now();
   const updateProgress = () => {
     const done = state.tasks.filter(task => task.status === 'done').length;
     const finished = state.tasks.filter(task => task.status !== 'running').length;
     status('并行生成 · ' + finished + ' / ' + providers.length + ' 已结束 · ' + done + ' 已保存 · ' + Math.floor((Date.now() - state.started) / 1000) + ' 秒', 'running');
+    renderBatchResults();
   };
   updateProgress(); progressTimer = setInterval(updateProgress, 500);
   let completed = false, stopped = false;
@@ -315,11 +353,17 @@ async function startBatchGeneration() {
       if (!line.trim()) return;
       const event = JSON.parse(line);
       if (event.type === 'batch_done') { completed = true; return; }
+      if (event.type === 'warning') { error(event.error); return; }
       const task = state.tasks.find(task => task.providerId === event.providerId);
       if (!task) return;
+      if (event.progress) task.progress = { ...event.progress, receivedAt: Date.now() };
       if (event.type === 'delta') { task.code += event.text; task.dirty = true; }
       else if (event.type === 'done') { Object.assign(task, { code: event.code, record: event.record, dirty: false, status: 'done' }); }
       else if (event.type === 'error') { task.status = 'error'; task.error = event.error; }
+      const current = activeTask();
+      if (!state.batchSelectionManual && task.code && task.providerId !== current?.providerId && (!current?.code || current.status === 'error' && task.status === 'done')) {
+        selectTask(task.providerId, false).catch(e => error(e.message));
+      }
       if (task.providerId === state.activeTaskId) {
         state.record = task.record;
         const editor = $('code-editor'), atBottom = editor.scrollTop + editor.clientHeight >= editor.scrollHeight - 60;
@@ -327,7 +371,7 @@ async function startBatchGeneration() {
         syncTaskView();
         if (event.type === 'done') preview().catch(e => error('作品已保存，预览未完成：' + e.message));
       }
-      renderBatchResults(); updateProgress();
+      updateProgress();
     }
     try {
       while (true) {
@@ -339,7 +383,10 @@ async function startBatchGeneration() {
     if (!completed || state.tasks.some(task => task.status === 'running')) throw new Error('连接已结束，部分任务未收到完成结果。');
   } catch (e) {
     stopped = e.name === 'AbortError';
-    state.tasks.filter(task => task.status === 'running').forEach(task => { task.status = stopped ? 'stopped' : 'error'; task.error = stopped ? '' : e.message; });
+    state.tasks.filter(task => task.status === 'running').forEach(task => {
+      task.status = stopped ? 'stopped' : 'error'; task.error = stopped ? '' : e.message;
+      if (task.progress) task.progress = { ...task.progress, phase: task.status, elapsedMs: Date.now() - state.started };
+    });
     if (!stopped) error(e.message);
   } finally {
     clearInterval(progressTimer); state.controller = null; renderBatchResults();
@@ -350,7 +397,7 @@ async function startBatchGeneration() {
     if (activeTask()?.status === 'done') {
       try { await preview(); setTab('preview'); } catch (e) { error('作品已保存，预览未完成：' + e.message); }
     } else if (state.code) setTab('code');
-    setBusy(false);
+    setBusy(false); renderGenerationDetail();
   }
 }
 async function saveCopy() {
