@@ -20,6 +20,29 @@ import { toBeijingISO, normalizeDegradationRecord } from './public/beijing-time.
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const MAX_CODE = 8 * 1024 * 1024;
+const PUBLIC_FILES = {
+  '/': ['index.html', 'text/html'],
+  '/app.js': ['app.js', 'text/javascript'],
+  '/model-picker.js': ['model-picker.js', 'text/javascript'],
+  '/model-picker.css': ['model-picker.css', 'text/css'],
+  '/cache-audit-analysis.js': ['cache-audit-analysis.js', 'text/javascript'],
+  '/cache-audit.js': ['cache-audit.js', 'text/javascript'],
+  '/degradation.js': ['degradation.js', 'text/javascript'],
+  '/beijing-time.js': ['beijing-time.js', 'text/javascript'],
+  '/degradation.css': ['degradation.css', 'text/css'],
+  '/cache-audit.css': ['cache-audit.css', 'text/css'],
+  '/probe.js': ['probe.js', 'text/javascript'],
+  '/probe.css': ['probe.css', 'text/css'],
+  '/styles.css': ['styles.css', 'text/css'],
+  '/icon.svg': ['icon.svg', 'image/svg+xml']
+};
+async function loadPublicFiles(publicDir) {
+  return new Map(await Promise.all(Object.entries(PUBLIC_FILES).map(async ([route, [file, mime]]) => {
+    const content = await fs.readFile(path.join(publicDir, file))
+      .catch(e => { throw new Error('无法读取界面文件：' + file, { cause: e }); });
+    return [route, { content, mime }];
+  })));
+}
 const CSP = "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'";
 async function atomic(file, value) {
   const tmp = file + '.' + randomUUID() + '.tmp';
@@ -53,6 +76,8 @@ function runPS(script, timeout = 180000) {
   });
 }
 export async function createApp(options = {}) {
+  // Keep the running backend, HTML, scripts and styles on the same version during updates.
+  const publicFiles = await loadPublicFiles(options.publicDir || path.join(ROOT, 'public'));
   const dataDir = options.dataDir || process.env.HTML_STUDIO_DATA_DIR || path.join(ROOT, 'data');
   await fs.mkdir(dataDir, { recursive: true });
   const configFile = path.join(dataDir, 'config.json'), historyFile = path.join(dataDir, 'history.json');
@@ -81,7 +106,7 @@ export async function createApp(options = {}) {
     getProxy: probeProxyUrl,
     listProviderModels: (p, key, signal) => listModelEntries({ ...p, reasoningLevel: config.reasoningLevel }, key, signal, providerFetch)
   });
-let stopping = false, shutdownTask, auditFinished = Promise.resolve(), generationFinished = Promise.resolve();
+  let stopping = false, shutdownTask, auditFinished = Promise.resolve(), generationFinished = Promise.resolve();
   let history = await jsonFile(historyFile, []);
   const generationRunsFile = path.join(dataDir, 'generation-runs.json');
   let generationRuns = (await jsonFile(generationRunsFile, [])).slice(0, 20);
@@ -669,11 +694,10 @@ let stopping = false, shutdownTask, auditFinished = Promise.resolve(), generatio
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Content-Security-Policy': "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none'; frame-src 'none'; worker-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'" });
         res.end(preview.code); return;
       }
-      const files = { '/': ['index.html', 'text/html'], '/app.js': ['app.js', 'text/javascript'], '/model-picker.js': ['model-picker.js', 'text/javascript'], '/model-picker.css': ['model-picker.css', 'text/css'], '/cache-audit-analysis.js': ['cache-audit-analysis.js', 'text/javascript'], '/cache-audit.js': ['cache-audit.js', 'text/javascript'], '/degradation.js': ['degradation.js', 'text/javascript'], '/probe.js': ['probe.js', 'text/javascript'], '/beijing-time.js': ['beijing-time.js', 'text/javascript'], '/degradation.css': ['degradation.css', 'text/css'], '/probe.css': ['probe.css', 'text/css'], '/cache-audit.css': ['cache-audit.css', 'text/css'], '/styles.css': ['styles.css', 'text/css'], '/icon.svg': ['icon.svg', 'image/svg+xml'] };
-      if (req.method === 'GET' && files[url.pathname]) {
-        const [file, mime] = files[url.pathname];
-        res.writeHead(200, { 'Content-Type': mime + '; charset=utf-8' });
-        res.end(await fs.readFile(path.join(ROOT, 'public', file))); return;
+      const asset = publicFiles.get(url.pathname);
+      if (req.method === 'GET' && asset) {
+        res.writeHead(200, { 'Content-Type': asset.mime + '; charset=utf-8' });
+        res.end(asset.content); return;
       }
       send(res, 404, { error: '找不到此页面。' });
     } catch (e) { if (!res.headersSent) send(res, 400, { error: safeError(e) }); else res.end(); }

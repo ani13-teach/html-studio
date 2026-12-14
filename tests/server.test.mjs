@@ -30,6 +30,32 @@ test('文件名只使用供应商名称和累计次数', () => {
   assert.equal(nextGenerationNumber([...legacy, { providerId: provider.id, generationNumber: 8 }], provider), 9);
 });
 
+test('更新期间仍提供同一套页面资源，重启后才加载新版', async t => {
+  const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'html-studio-assets-'));
+  t.after(() => fs.rm(temp, { recursive: true, force: true }));
+  const publicDir = path.join(temp, 'public');
+  await fs.cp(new URL('../public/', import.meta.url), publicDir, { recursive: true });
+  const options = { publicDir, dataDir: path.join(temp, 'data') };
+  const assets = [['/', 'index.html'], ['/app.js', 'app.js'], ['/styles.css', 'styles.css']];
+  const app = await createApp(options);
+  t.after(() => app.shutdown());
+  const url = await app.listen();
+  for (const [route, file] of assets) {
+    const original = await fs.readFile(path.join(publicDir, file), 'utf8');
+    await fs.writeFile(path.join(publicDir, file), 'updated ' + file);
+    const response = await fetch(url + route);
+    assert.equal(response.status, 200);
+    assert.equal(await response.text(), original);
+  }
+  await app.shutdown();
+  const restartedApp = await createApp(options);
+  t.after(() => restartedApp.shutdown());
+  const restartedURL = await restartedApp.listen();
+  for (const [route, file] of assets) {
+    assert.equal(await fetch(restartedURL + route).then(r => r.text()), 'updated ' + file);
+  }
+});
+
 test('本地服务完整流程', { timeout: 120000 }, async t => {
   const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'html-studio-test-'));
   const html = '<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><title>测试作品</title></head><body>孙悟空大战杨戬<script>window.demo=1</script></body></html>';

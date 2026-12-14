@@ -87,7 +87,8 @@ async function setupApp(t, probeTools) {
 test('多供应商同模型并行检测：密钥、地址、结果与产物互不串用', { timeout: 60000 }, async t => {
   const expectedKeys = {};
   const calls = [];
-  let active = 0, maxActive = 0;
+  let active = 0, maxActive = 0, releaseFirstPair;
+  const firstPair = new Promise(resolve => { releaseFirstPair = resolve; });
   const fake = {
     async info() { return { installed: true, toolsDir: 'fake', lmfpd: { version: '0.0.1', bankModels: 83 }, ccfp: { version: '2.9.0', dataset: '2.8.0', models: 124 } }; },
     async update() { return this.info(); },
@@ -102,7 +103,9 @@ test('多供应商同模型并行检测：密钥、地址、结果与产物互�
       try {
         assert.equal(expectedKeys[provider.id], key, '检测阶段密钥串用：' + step);
         calls.push({ kind: 'step', step, providerId: provider.id, key, baseUrl: target.baseUrl, model: provider.model, reportDir, options: { ...options } });
-        await delay(step === 'fingerprint' ? 40 : 55);
+        // The Windows key helper can stagger worker startup; wait for actual overlap.
+        if (active >= 2) releaseFirstPair();
+        await firstPair;
         if (step === 'fingerprint') return { summary: { prediction: provider.model, probability: 0.99, usedSamples: 3, top: [{ model: provider.model, score: 3 }], tokenizer: { className: provider.id + '-tok', claimStatus: 'consistent' } }, artifacts: [path.join(reportDir, provider.id + '-fp.json')] };
         if (step === 'identity') return { summary: { level: 'trustworthy', conclusion: provider.name + ' 可信', confidence: 100 + calls.filter(c => c.providerId === provider.id && c.step === 'identity').length * 0, capability: { ratio: 1, label: '能力正常', downgrade: false, failed: [] }, knowledge: { latestKnown: '2026-05', earliestUnknown: '2026-06', fabricated: [] }, api: { protocol: target.protocol, requested: provider.model, calls: 3, errors: 0, returnedModels: [{ value: provider.id + '-ret', count: 3 }], modelMismatch: false, mixedRouting: false, mixedReasons: [], tokenDrift: [], canaryTokens: 11, thinkLeak: false }, claimed: { modelId: provider.name, provider: 'OpenAI', knowledgeCutoff: '2026-05' }, flags: [] }, artifacts: [path.join(reportDir, provider.id + '-id.json')] };
         return { summary: { verdict: 'trustworthy', label: provider.name + ' 未见降智', score: 100, passRate: { easy: 1, medium: 1, hard: 1 }, flags: [] }, artifacts: [path.join(reportDir, provider.id + '-iq.json')] };
@@ -124,9 +127,12 @@ test('多供应商同模型并行检测：密钥、地址、结果与产物互�
   assert.equal((await post('/api/probe/check', { providerIds: [ids[0], ids[0]], suites: ['identity'] })).status, 400);
   assert.equal((await post('/api/probe/check', { providerIds: ids, suites: ['identity'], concurrency: 9 })).status, 400);
 
+  const timer = setTimeout(releaseFirstPair, 10_000);
+  t.after(() => clearTimeout(timer));
   const response = await post('/api/probe/check', { providerIds: ids, suites: ['fingerprint', 'identity', 'downgrade'], concurrency: 2, iqLevel: 'standard', tokenizer: true });
   assert.equal(response.status, 200);
   const events = (await response.text()).trim().split('\n').map(line => JSON.parse(line));
+  clearTimeout(timer);
   const start = events.find(e => e.type === 'start');
   assert.equal(start.providers.length, 3);
   const dones = events.filter(e => e.type === 'provider_done');
