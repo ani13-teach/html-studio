@@ -79,6 +79,15 @@ test('多供应商批量生成', { timeout: 120000 }, async t => {
       assert.equal(task.code, html(p.model)); assert.equal(await fs.readFile(task.record.path, 'utf8'), html(p.model));
       assert.equal(task.record.filename, p.name + '-1.html');
       assert.equal(task.record.generationNumber, 1);
+      const metrics = result.filter(e => e.type === 'metrics' && e.providerId === p.id);
+      assert.equal(metrics.length, 2);
+      assert.equal(metrics[0].metrics.firstTextMs, null);
+      assert.ok(metrics[0].metrics.firstPacketBytes > 0);
+      assert.ok(metrics[1].metrics.firstTextMs >= metrics[0].metrics.firstPacketMs);
+      assert.deepEqual(task.record.responseMetrics, metrics[1].metrics);
+      assert.ok(result.indexOf(metrics[1]) < result.findIndex(e => e.type === 'delta' && e.providerId === p.id));
+      const restored = await fetch(url + '/api/result?id=' + task.record.id).then(r => r.json());
+      assert.deepEqual(restored.record.responseMetrics, metrics[1].metrics);
     }
     assert.equal((await getState()).history.length, 2);
     assert.deepEqual(captured.map(p => p.messages.at(-1).content), ['同一条需求', '同一条需求']);
@@ -115,6 +124,7 @@ test('多供应商批量生成', { timeout: 120000 }, async t => {
     assert.equal((await post('/api/settings', { network: { mode: 'direct' } })).status, 400);
     controller.abort(); await reader.cancel().catch(() => {});
     await until(() => closed.includes('first-model') && closed.includes('second-model'));
+    await until(async () => !(await getState()).busy);
     assert.equal((await getState()).history.length, before);
     mode = 'normal';
   });

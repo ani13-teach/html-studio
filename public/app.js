@@ -1,7 +1,7 @@
 'use strict';
 const $ = id => document.getElementById(id);
 const types = { openai: 'OpenAI · Chat Completions', responses: 'OpenAI · Responses', anthropic: 'Anthropic · Claude', gemini: 'Google · Gemini' };
-const state = { token: '', providers: [], tags: [], singleTagIds: [], batchTagIds: [], tagSaving: false, selectedProviderId: '', outputDir: '', network: { mode: 'system', url: '' }, reasoningLevel: 'high', degradationRecordLimit: 500, degradationBackgroundEnabled: false, backgroundSaving: false, recordsSaving: false, savedNetworkSnapshot: '', networkRevision: 0, history: [], presets: [], presetId: '', code: '', record: null, dirty: false, busy: false, controller: null, settingsId: '', previewRevision: 0, started: 0, elapsed: 0, savedProviderSnapshot: '', batchMode: false, batchSupported: false, batchProviderIds: [], tasks: [], activeTaskId: '', batchPrompt: '', batchPresetId: '' };
+const state = { token: '', providers: [], tags: [], singleTagIds: [], batchTagIds: [], tagSaving: false, selectedProviderId: '', outputDir: '', network: { mode: 'system', url: '' }, reasoningLevel: 'high', degradationRecordLimit: 500, degradationBackgroundEnabled: false, backgroundSaving: false, recordsSaving: false, savedNetworkSnapshot: '', networkRevision: 0, history: [], presets: [], presetId: '', code: '', record: null, responseMetrics: null, dirty: false, busy: false, controller: null, settingsId: '', previewRevision: 0, started: 0, elapsed: 0, savedProviderSnapshot: '', batchMode: false, batchSupported: false, batchProviderIds: [], tasks: [], activeTaskId: '', batchPrompt: '', batchPresetId: '' };
 const phaseLabels = { connecting: '正在连接', waiting: '已收到响应，等待正文', thinking: '正在思考', generating: '生成中', saving: '正在保存', done: '已保存', error: '生成失败', stopped: '已停止' };
 state.generationProgress = null; state.batchSelectionManual = false;
 const historyUI = { managing: false, selected: new Set(), deleteIds: [], deleting: false };
@@ -26,7 +26,7 @@ function currentProvider() { return state.providers.find(p => p.id === state.sel
 async function refreshState() {
   const next = await api('/api/state');
   Object.assign(state, { token: next.token, batchSupported: next.capabilities?.batchGeneration === true, providers: next.providers, tags: next.tags || [], selectedProviderId: next.selectedProviderId, outputDir: next.outputDir, network: next.network || { mode: 'system', url: '' }, reasoningLevel: next.reasoningLevel || 'high', degradationRecordLimit: next.degradationRecordLimit ?? 500, degradationBackgroundEnabled: next.degradationBackgroundEnabled === true, presets: next.presets || [], history: next.history });
-  window.studioState = { token: state.token, providers: state.providers, degradationRecordLimit: state.degradationRecordLimit, degradationBackgroundEnabled: state.degradationBackgroundEnabled, degradationBackgroundSupported: next.capabilities?.degradationBackground === true };
+  window.studioState = { token: state.token, providers: state.providers, degradationRecordLimit: state.degradationRecordLimit, degradationBackgroundEnabled: state.degradationBackgroundEnabled, degradationBackgroundSupported: next.capabilities?.degradationBackground === true, probeSupported: next.capabilities?.probeCheck === true, probeModelMap: next.probeModelMap || {} };
   state.singleTagIds = state.singleTagIds.filter(id => state.tags.some(tag => tag.id === id));
   state.batchTagIds = state.batchTagIds.filter(id => state.tags.some(tag => tag.id === id));
   renderProviders(); renderHistory();
@@ -190,7 +190,19 @@ function status(text, kind = '') {
   $('status-text').textContent = text;
   $('generation-status').className = 'generation-status' + (kind ? ' ' + kind : '');
 }
+function renderResponseMetrics() {
+  const task = activeTask(), metrics = task ? task.responseMetrics : state.responseMetrics;
+  const waiting = state.busy && (!task || task.status === 'running');
+  const missing = metrics ? (waiting ? '等待中' : '未收到') : '—';
+  const time = value => Number.isFinite(value) ? (value < 1000 ? value + ' ms' : (value / 1000).toFixed(2) + ' 秒') : missing;
+  const bytes = metrics?.firstPacketBytes;
+  $('first-text-time').textContent = time(metrics?.firstTextMs);
+  $('first-packet-time').textContent = time(metrics?.firstPacketMs);
+  $('first-packet-size').textContent = Number.isFinite(bytes) ? (bytes < 1024 ? bytes + ' B' : (bytes / 1024).toFixed(2) + ' KB') : missing;
+  $('response-metrics').setAttribute('aria-label', '供应商响应统计' + (task ? '：' + task.name : ''));
+}
 function syncCode() {
+  renderResponseMetrics();
   const hasCode = Boolean(state.code.trim());
   $('save-button').disabled = !hasCode || state.busy;
   $('download-button').disabled = !hasCode || state.busy;
@@ -229,8 +241,8 @@ function setTab(tab) {
   $('preview-panel').hidden = !preview; $('code-panel').hidden = preview;
 }
 function setView(view) {
-  if (!['workspace', 'history', 'audit', 'degradation'].includes(view)) view = 'workspace';
-  for (const name of ['workspace', 'history', 'audit', 'degradation']) {
+  if (!['workspace', 'history', 'audit', 'degradation', 'probe'].includes(view)) view = 'workspace';
+  for (const name of ['workspace', 'history', 'audit', 'degradation', 'probe']) {
     $(name + '-view').hidden = name !== view; $(name + '-nav').classList.toggle('active', name === view);
   }
   window.history.replaceState(null, '', '#' + view);
@@ -279,7 +291,7 @@ async function startGeneration() {
   if (!canReplace()) return;
   if (state.batchMode) { await startBatchGeneration(); return; }
   await syncModel(); resetTasks();
-  invalidatePreview(); state.record = null; setCode('', false); setBusy(true);
+  invalidatePreview(); state.record = null; state.responseMetrics = {}; setCode('', false); setBusy(true);
   state.controller = new AbortController(); state.started = Date.now(); state.elapsed = 0;
   status('正在连接供应商…', 'running');
   progressTimer = setInterval(() => {
@@ -299,12 +311,13 @@ async function startGeneration() {
         if (event.type === 'progress') status(progressLabel(state.generationProgress, state.code), 'running');
       }
       if (event.type === 'warning') error(event.error);
+      if (event.type === 'metrics') { state.responseMetrics = event.metrics; renderResponseMetrics(); }
       if (event.type === 'delta') {
         state.code += event.text; state.dirty = true;
         const editor = $('code-editor'); const atBottom = editor.scrollTop + editor.clientHeight >= editor.scrollHeight - 60;
         editor.value = state.code; if (atBottom) editor.scrollTop = editor.scrollHeight; syncCode();
       } else if (event.type === 'done') {
-        state.record = event.record; setCode(event.code, false); completed = true;
+        state.record = event.record; state.responseMetrics = event.record.responseMetrics || state.responseMetrics; setCode(event.code, false); completed = true;
       } else if (event.type === 'error') throw new Error(event.error);
     }
     try {
@@ -333,7 +346,7 @@ async function startBatchGeneration() {
   const providers = state.providers.filter(p => state.batchProviderIds.includes(p.id));
   if (!providers.length) throw new Error('请至少勾选一家供应商。');
   state.batchPrompt = $('prompt').value.trim(); state.batchPresetId = state.presetId;
-  state.tasks = providers.map(p => ({ providerId: p.id, name: p.name, model: p.model, code: '', record: null, dirty: false, status: 'running', error: '' }));
+  state.tasks = providers.map(p => ({ providerId: p.id, name: p.name, model: p.model, code: '', record: null, responseMetrics: {}, dirty: false, status: 'running', error: '' }));
   state.activeTaskId = providers[0].id; state.batchSelectionManual = false; state.generationProgress = null;
   invalidatePreview(); state.record = null; setCode('', false); setBusy(true); renderBatchResults();
   state.controller = new AbortController(); state.started = Date.now();
@@ -357,8 +370,9 @@ async function startBatchGeneration() {
       const task = state.tasks.find(task => task.providerId === event.providerId);
       if (!task) return;
       if (event.progress) task.progress = { ...event.progress, receivedAt: Date.now() };
+      if (event.type === 'metrics') { task.responseMetrics = event.metrics; }
       if (event.type === 'delta') { task.code += event.text; task.dirty = true; }
-      else if (event.type === 'done') { Object.assign(task, { code: event.code, record: event.record, dirty: false, status: 'done' }); }
+      else if (event.type === 'done') { Object.assign(task, { code: event.code, record: event.record, responseMetrics: event.record.responseMetrics || task.responseMetrics, dirty: false, status: 'done' }); }
       else if (event.type === 'error') { task.status = 'error'; task.error = event.error; }
       const current = activeTask();
       if (!state.batchSelectionManual && task.code && task.providerId !== current?.providerId && (!current?.code || current.status === 'error' && task.status === 'done')) {
@@ -508,7 +522,7 @@ function renderHistory() {
     open.addEventListener('click', safe(async () => {
       if (state.busy || !canReplace()) return;
       const result = await api('/api/result?id=' + encodeURIComponent(r.id));
-      resetTasks(); invalidatePreview(); state.record = result.record; setCode(result.code, false);
+      resetTasks(); invalidatePreview(); state.record = result.record; state.responseMetrics = result.record.responseMetrics || null; setCode(result.code, false);
       $('prompt').value = result.record.prompt; updatePrompt(); setView('workspace');
       status('已打开本地作品'); await preview(); setTab('preview');
     }));
@@ -654,6 +668,7 @@ $('dismiss-error').addEventListener('click', clearError);
 $('workspace-nav').addEventListener('click', () => setView('workspace'));
 $('history-nav').addEventListener('click', () => setView('history'));
 $('degradation-nav').addEventListener('click', () => setView('degradation'));
+$('probe-nav').addEventListener('click', () => setView('probe'));
 $('history-search').addEventListener('input', () => { historyUI.selected.clear(); renderHistory(); });
 $('history-manage').addEventListener('click', () => { historyUI.managing = !historyUI.managing; historyUI.selected.clear(); renderHistory(); });
 $('history-select-all').addEventListener('change', () => {
@@ -777,7 +792,7 @@ $('code-editor').addEventListener('keydown', e => {
 $('copy-button').addEventListener('click', safe(async () => { await navigator.clipboard.writeText(state.code); toast('代码已复制'); }));
 $('new-button').addEventListener('click', () => {
   if (!canReplace()) return;
-  clearError(); resetTasks(); invalidatePreview(); state.record = null; setCode('', false); $('prompt').value = ''; updatePrompt(); $('empty-state').hidden = false; setTab('preview'); status('准备就绪'); $('prompt').focus();
+  clearError(); resetTasks(); invalidatePreview(); state.record = null; state.responseMetrics = null; setCode('', false); $('prompt').value = ''; updatePrompt(); $('empty-state').hidden = false; setTab('preview'); status('准备就绪'); $('prompt').focus();
 });
 document.querySelectorAll('[data-example]').forEach(el => el.addEventListener('click', () => { const preset = state.presets.find(p => p.id === el.dataset.example); if (!preset) return; $('prompt').value = preset.prompt; updatePrompt(); $('prompt').focus(); }));
 document.addEventListener('keydown', safe(async e => { if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && !$('settings-dialog').open && !state.busy && $('audit-view').hidden) { e.preventDefault(); await startGeneration(); } }));

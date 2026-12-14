@@ -61,10 +61,12 @@ try {
       releaseThinking = () => { clearInterval(timer); res.end('data: ' + JSON.stringify({ choices: [{ delta: { content: html } }] }) + '\n\ndata: [DONE]\n\n'); };
       res.once('close', () => clearInterval(timer)); return;
     }
+    if (mode === 'packet-only') { res.write(': heartbeat\n\n'); return; }
     if (mode === 'slow' || (mode === 'batch-partial-stop' && payload.model === 'another-model')) {
       res.write('data: ' + JSON.stringify({ choices: [{ delta: { content: '<!DOCTYPE html><html>' } }] }) + '\n\n');
       const timer = setInterval(() => res.write(': heartbeat\n\n'), 200); res.on('close', () => clearInterval(timer)); return;
     }
+    res.write(': 心跳\n\n');
     const output = mode.startsWith('batch') ? html.replace('交互式轨道动画', payload.model + ' 作品') : html;
     const chunks = output.match(/[\s\S]{1,120}/g); let i = 0;
     const timer = setInterval(() => {
@@ -97,6 +99,7 @@ try {
   await size(1440, 900); await call('Page.navigate', { url });
   await until(() => evaluate('document.getElementById("generate-button") && !document.getElementById("generate-button").disabled'), '首页未就绪');
   await screenshot('desktop-empty');
+  assert.deepEqual(await evaluate('Array.from(document.querySelectorAll("#response-metrics dd"), el => el.textContent)'), ['—', '—', '—']);
   assert.ok(await evaluate('document.getElementById("output-path").getBoundingClientRect().bottom <= window.innerHeight'), '桌面首屏应能看到保存位置');
   await click('settings-button');
   assert.equal(await evaluate('document.getElementById("provider-tokens").value'), '64000');
@@ -308,6 +311,9 @@ try {
   await until(() => evaluate('!document.getElementById("preview-frame").hidden'), '预览未显示');
   assert.equal(await evaluate('document.getElementById("document-status").textContent'), '已保存 · 本地测试供应商-1.html');
   assert.equal((await fetch(url + '/api/state').then(r => r.json())).history[0].providerId, firstProviderId);
+  assert.ok(await evaluate('state.responseMetrics.firstTextMs >= state.responseMetrics.firstPacketMs && state.responseMetrics.firstPacketBytes > 0'));
+  assert.ok(await evaluate('Array.from(document.querySelectorAll("#response-metrics dd")).every(el => /ms|秒|B/.test(el.textContent))'));
+  assert.deepEqual(await evaluate('state.record.responseMetrics'), await evaluate('state.responseMetrics'));
   await click('clear-workspace-tags');
   assert.equal(await evaluate('document.body.dataset.compromised'), undefined);
   const targets = (await cdp.call('Target.getTargets')).targetInfos;
@@ -334,6 +340,12 @@ try {
   await fill('history-search', '没有这项内容'); assert.equal(await evaluate('document.querySelectorAll(".history-row").length'), 0);
   await fill('history-search', ''); await evaluate('document.querySelector(".history-row button").click()');
   await until(() => evaluate('document.getElementById("status-text").textContent.includes("已打开")'), '历史未打开');
+  assert.deepEqual(await evaluate('Array.from(document.querySelectorAll("#response-metrics dd"), el => el.textContent)'), ['—', '—', '—']);
+  await click('history-nav');
+  await evaluate('document.querySelector(".history-row[data-id=" + CSS.escape(state.history.find(r => r.responseMetrics).id) + "] button").click()');
+  await until(() => evaluate('!document.getElementById("workspace-view").hidden && !!state.record?.responseMetrics'), '历史统计未恢复');
+  assert.deepEqual(await evaluate('state.responseMetrics'), await evaluate('state.record.responseMetrics'));
+  assert.ok(await evaluate('Array.from(document.querySelectorAll("#response-metrics dd")).every(el => /ms|秒|B/.test(el.textContent))'));
   await size(900, 760); await screenshot('narrow-desktop');
   assert.equal(await evaluate('document.documentElement.scrollWidth <= window.innerWidth'), true);
   await size(390, 844); await screenshot('mobile-top');
@@ -363,6 +375,7 @@ try {
   assert.equal(await evaluate('document.getElementById("clear-workspace-tags").disabled'), true);
   await until(() => evaluate('document.querySelectorAll(".batch-result[data-status=done]").length === 2 && !document.getElementById("generate-button").disabled'), '批量生成未完成');
   assert.equal(await evaluate('document.getElementById("history-count").textContent'), '4');
+  assert.ok(await evaluate('state.tasks.every(task => task.responseMetrics.firstPacketBytes > 0 && task.responseMetrics.firstTextMs >= task.responseMetrics.firstPacketMs)'));
   await screenshot('batch-desktop');
   assert.ok(await evaluate('document.getElementById("output-path").getBoundingClientRect().bottom <= window.innerHeight'), '批量模式首屏应能看到保存位置');
   await call('Page.bringToFront');
@@ -373,6 +386,8 @@ try {
   await call('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, text: '\r' });
   await call('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
   await until(() => evaluate('document.querySelector(' + batchResult(secondProviderId) + ').getAttribute("aria-pressed") === "true"'), '键盘无法切换结果');
+  assert.equal(await evaluate('document.getElementById("response-metrics").getAttribute("aria-label")'), await evaluate('"供应商响应统计：" + activeTask().name'));
+  assert.equal(await evaluate('document.getElementById("first-packet-size").textContent'), await evaluate('activeTask().responseMetrics.firstPacketBytes + " B"'));
   await click('code-tab');
   assert.match(await evaluate('document.getElementById("code-editor").value'), /another-model 作品/);
   const batchEdited = html.replace('交互式轨道动画', '第二家修改后的作品');
@@ -426,11 +441,26 @@ try {
   mode = 'error'; await click('generate-button');
   await until(() => evaluate('!document.getElementById("error-banner").hidden && !document.getElementById("generate-button").disabled'), '错误未显示');
   assert.match(await evaluate('document.getElementById("error-message").textContent'), /503/);
+  assert.equal(await evaluate('document.getElementById("first-text-time").textContent'), '未收到');
+  assert.equal(await evaluate('state.responseMetrics.firstTextMs'), null);
+  assert.ok(await evaluate('state.responseMetrics.firstPacketBytes > 0'));
+  mode = 'packet-only'; await click('generate-button');
+  await until(() => evaluate('state.busy && state.responseMetrics.firstPacketBytes > 0'), '首包统计未实时显示');
+  assert.equal(await evaluate('document.getElementById("first-text-time").textContent'), '等待中');
+  assert.equal(await evaluate('state.responseMetrics.firstTextMs'), null);
+  const packetOnly = await evaluate('state.responseMetrics');
+  await screenshot('response-packet-waiting');
+  await click('stop-button');
+  await until(() => evaluate('!state.busy'), '首字等待期间未停止');
+  assert.equal(await evaluate('document.getElementById("first-text-time").textContent'), '未收到');
+  assert.deepEqual(await evaluate('state.responseMetrics'), packetOnly);
   mode = 'slow'; await click('generate-button');
   await until(() => evaluate('document.getElementById("code-editor").value.includes("<!DOCTYPE html>")'), '流式代码未显示');
   await click('stop-button');
   await until(() => evaluate('document.getElementById("status-text").textContent.includes("已停止") && !document.getElementById("generate-button").disabled'), '未停止');
   assert.equal(await evaluate('document.getElementById("code-editor").value'), '<!DOCTYPE html><html>');
+  assert.ok(await evaluate('state.responseMetrics.firstTextMs >= state.responseMetrics.firstPacketMs && state.responseMetrics.firstPacketBytes > 0'));
+  assert.ok(await evaluate('Array.from(document.querySelectorAll("#response-metrics dd")).every(el => /ms|秒|B/.test(el.textContent))'));
   assert.equal(await evaluate('document.getElementById("history-count").textContent'), historyBeforeFailures);
   await click('download-button');
   await until(() => evaluate('!document.getElementById("error-banner").hidden'), '不完整的 HTML 下载应显示错误');
@@ -640,7 +670,7 @@ try {
   await screenshot('audit-stopped');
   await call('Page.reload');
   await until(() => evaluate('typeof auditUI !== "undefined" && state.token && !document.getElementById("audit-view").hidden'), '缓存审计直接入口未恢复');
-  await until(() => evaluate('auditUI.runId === ' + JSON.stringify(stoppedRun) + ' && auditUI.tasks.every(t => t.status === "stopped")'), '刷新后审计日志未恢复');
+  await until(() => evaluate('typeof auditUI !== "undefined" && auditUI.runId === ' + JSON.stringify(stoppedRun) + ' && auditUI.tasks.every(t => t.status === "stopped")'), '刷新后审计日志未恢复');
   assert.equal(await evaluate('document.getElementById("audit-history").options.length'), 6);
   await screenshot('audit-history-restored');
   await click('audit-manage');

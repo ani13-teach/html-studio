@@ -9,11 +9,13 @@
   <link rel="stylesheet" href="/cache-audit.css">
   <link rel="stylesheet" href="/model-picker.css">
   <link rel="stylesheet" href="/degradation.css">
+  <link rel="stylesheet" href="/probe.css">
   <script src="/model-picker.js" defer></script>
   <script src="/app.js" defer></script>
   <script src="/cache-audit-analysis.js" defer></script>
   <script src="/cache-audit.js" defer></script>
   <script src="/degradation.js" type="module"></script>
+  <script src="/probe.js" type="module"></script>
 </head>
 <body>
   <header class="topbar">
@@ -22,6 +24,7 @@
       <button class="nav-item active" id="workspace-nav" type="button">创作台</button>
       <button class="nav-item" id="audit-nav" type="button">缓存审计</button>
       <button class="nav-item" id="degradation-nav" type="button">降智检测</button>
+      <button class="nav-item" id="probe-nav" type="button">探针检测</button>
       <button class="nav-item" id="history-nav" type="button">生成历史 <span class="nav-count" id="history-count">0</span></button>
     </nav>
     <div class="top-actions"><span class="local-badge"><i></i> 本地工作台</span><button class="button ghost" id="settings-button" type="button"><span aria-hidden="true">⚙</span> 设置</button></div>
@@ -57,6 +60,11 @@
           <div class="output-toolbar"><div class="output-tabs" role="tablist" aria-label="结果视图"><button type="button" id="preview-tab" role="tab" aria-selected="true" aria-controls="preview-panel" class="active">预览</button><button type="button" id="code-tab" role="tab" aria-selected="false" aria-controls="code-panel">代码 <span class="code-tag">&lt;/&gt;</span></button></div><div class="output-actions"><button id="refresh-preview" class="icon-button" title="刷新预览" aria-label="刷新预览" type="button" disabled>↻</button><span class="toolbar-divider"></span><button id="save-button" class="button ghost compact" type="button" disabled>保存副本</button><button id="download-button" class="button dark compact" type="button" disabled><span aria-hidden="true">↓</span> 下载 HTML</button></div></div>
           <div id="batch-results" class="batch-results" hidden><div class="batch-results-heading"><strong>本批结果</strong><span id="batch-summary" role="status"></span></div><div id="batch-result-list" class="batch-result-list" role="group" aria-label="切换供应商结果"></div><p id="batch-task-error" class="batch-task-error" hidden></p></div>
           <p id="generation-detail" class="generation-detail" role="status" hidden></p>
+          <dl id="response-metrics" class="response-metrics" aria-label="供应商响应统计" aria-live="polite" aria-atomic="true">
+            <div title="从发出供应商请求到收到首段正文，不含思考内容"><dt>首字响应时间</dt><dd id="first-text-time">—</dd></div>
+            <div title="从发出供应商请求到读到首个响应体数据块，包含心跳或思考事件"><dt>首包响应时间</dt><dd id="first-packet-time">—</dd></div>
+            <div title="首个响应体数据块的字节数，包含协议内容，按解压后的数据统计"><dt>首包大小</dt><dd id="first-packet-size">—</dd></div>
+          </dl>
           <div id="preview-panel" class="preview-panel" role="tabpanel" aria-labelledby="preview-tab"><div class="preview-controls" id="preview-controls" hidden><span id="preview-title">HTML 预览</span><label class="sr-only" for="preview-size">预览尺寸</label><select id="preview-size"><option value="fit">适应窗口</option><option value="desktop">桌面 · 1280</option><option value="mobile">手机 · 390</option></select></div><div id="preview-stage" class="preview-stage"><div class="empty-state" id="empty-state"><div class="empty-symbol" aria-hidden="true"><span>&lt;</span><i></i><span>/&gt;</span></div><h2>等待生成 HTML</h2><p>在左侧输入需求，选择模型后开始生成。</p><div class="empty-flow"><span>输入想法</span><b>→</b><span>生成代码</span><b>→</b><span>预览 · 下载</span></div></div><iframe id="preview-frame" title="HTML 作品预览" sandbox="allow-scripts" referrerpolicy="no-referrer" hidden></iframe><div id="preview-pending" class="preview-pending" hidden><span class="spinner"></span><strong id="generation-phase">正在连接供应商</strong><p id="generation-activity">等待供应商返回响应。</p></div></div></div>
           <div id="code-panel" class="code-panel" role="tabpanel" aria-labelledby="code-tab" hidden><div class="editor-heading"><span><i></i> index.html</span><button id="copy-button" class="text-button" type="button" disabled>复制代码</button></div><label for="code-editor" class="sr-only">HTML 源代码编辑器</label><textarea id="code-editor" class="code-editor" spellcheck="false" placeholder="生成的 HTML 代码会显示在这里，也可以粘贴代码进行预览。" autocapitalize="off" autocomplete="off"></textarea></div>
           <footer class="output-footer"><span id="document-status">尚无作品</span><span id="code-stats">HTML · CSS · JavaScript</span></footer>
@@ -117,6 +125,39 @@
           <div class="audit-result-heading"><h2>检测记录</h2><div class="degradation-actions"><button id="degradation-export" class="text-button" type="button">导出记录</button><button id="degradation-clear" class="text-button" type="button">清空</button></div></div>
           <div id="degradation-summary" class="degradation-summary" role="status">尚未开始</div>
           <div id="degradation-records" class="degradation-records"><div class="audit-empty"><span class="step">ANSWER CHECK</span><h2>等待检测</h2><p>启动计划后，在这里查看每次完整回答、判分和响应耗时。</p></div></div>
+        </section>
+      </div>
+    </section>
+    <section id="probe-view" hidden>
+      <div class="page-heading"><div><div class="eyebrow">PROBE DETECTION</div><h1>探针检测<span class="title-dot">.</span></h1><p>复用已配置的供应商和模型，检测模型身份、能力与降智。</p></div></div>
+      <div class="probe-layout">
+        <form id="probe-form" class="composer probe-composer">
+          <div class="section-title"><span class="step">01</span><h2>检测供应商</h2><button id="probe-manage" class="text-button push" type="button">管理</button></div>
+          <div class="batch-selection-heading"><span id="probe-selection-count" role="status">已选 0 家</span><button id="probe-select-all" class="text-button" type="button" disabled>全选</button></div>
+          <div id="probe-provider-list" class="batch-provider-list" role="group" aria-label="探针检测供应商"></div>
+          <div class="probe-match-head"><span>模型 ID 匹配</span><button id="probe-resolve" class="text-button" type="button">匹配模型 ID</button></div>
+          <div id="probe-match-list" class="probe-match-list"><p class="field-meta">点击“匹配模型 ID”，查看配置模型对应的官方模型 ID，可手动指定。</p></div>
+          <div class="composer-divider"></div>
+          <div class="section-title"><span class="step">02</span><h2>检测项目</h2></div>
+          <div class="probe-suites">
+            <label class="batch-toggle"><input id="probe-suite-fingerprint" type="checkbox" checked>随机数指纹与分词器</label>
+            <label class="batch-toggle"><input id="probe-suite-identity" type="checkbox" checked>身份与能力探针</label>
+            <label class="batch-toggle"><input id="probe-suite-downgrade" type="checkbox" checked>降智检测</label>
+          </div>
+          <div class="probe-fields">
+            <div><label for="probe-iq-level">降智检测档位</label><select id="probe-iq-level"><option value="quick">快速 · 12 题</option><option value="standard" selected>标准 · 23 题</option><option value="full">完整 · 46 题</option></select></div>
+            <div><label for="probe-concurrency">并行供应商数</label><input id="probe-concurrency" type="number" min="1" max="8" step="1" value="4" required></div>
+          </div>
+          <p id="probe-tools-status" class="field-meta" role="status">正在读取模型库信息…</p>
+          <div class="probe-tools-actions"><button id="probe-update-tools" class="button secondary compact" type="button">更新模型库</button></div>
+          <p class="field-meta">首次运行需联网下载开源探针工具和参考库。</p>
+          <div class="generate-actions"><button id="probe-start-button" class="button primary generate" type="submit">开始检测</button><button id="probe-stop" class="button stop" type="button" hidden>停止</button></div>
+          <p id="probe-status" class="field-meta" role="status">准备就绪</p>
+        </form>
+        <section class="probe-results" aria-label="探针检测记录">
+          <div class="audit-result-heading"><h2>检测记录</h2><div class="degradation-actions"><button id="probe-export" class="text-button" type="button">导出记录</button><button id="probe-clear" class="text-button" type="button">清空</button></div></div>
+          <div id="probe-summary" class="degradation-summary" role="status">尚未开始</div>
+          <div id="probe-records" class="probe-records"><div class="audit-empty"><span class="step">PROBE</span><h2>等待检测</h2><p>选择供应商和检测项目后开始。</p></div></div>
         </section>
       </div>
     </section>
